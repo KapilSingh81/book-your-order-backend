@@ -4,8 +4,9 @@ import validator from "validator";
 import { Op, fn, col, where as sqlWhere } from "sequelize";
 import { dbConnect } from "../config/db.config.js";
 import ResponseService from "../utils/httpService.js";
-import { staffModel, roleModel, hotelModel, paymentMethodModel } from "../model/index.js";
+import { staffModel, roleModel, hotelModel, paymentMethodModel, planModel } from "../model/index.js";
 import { DEFAULT_PAYMENT_METHODS } from "../model/paymentMethodModel.js";
+import { seedDefaultStages } from "../model/orderStageModel.js";
 import { isBlank, slugify } from "../utils/hotelScope.js";
 
 const SALT_ROUNDS = 10;
@@ -45,8 +46,13 @@ const Login = async (req, res) => {
         const isMatch = await bcrypt.compare(String(password), staff.password_hash);
         if (!isMatch) return ResponseService.badRequest(res, "Invalid email or password");
 
-        const hotel = await hotelModel.findOne({ where: { pk_hotel_id: staff.fk_hotel_id, is_deleted: false } });
-        if (!hotel) return ResponseService.badRequest(res, "Your hotel is not active");
+        const roleName = String(staff.role?.name ?? "").toLowerCase();
+        let hotel = null;
+        if (roleName !== "super_admin") {
+            hotel = await hotelModel.findOne({ where: { pk_hotel_id: staff.fk_hotel_id, is_deleted: false } });
+            if (!hotel) return ResponseService.badRequest(res, "Your hotel is not active");
+            if (hotel.is_active === false) return ResponseService.forbidden(res, "Your hotel account is paused. Please contact support.");
+        }
 
         return ResponseService.success(res, "Login successfully", { user: userDto(staff, staff.role, hotel), token: signToken(staff) });
     } catch (error) {
@@ -57,9 +63,23 @@ const Login = async (req, res) => {
 /** Token se wapas user (page refresh par session wapas banane ke liye) */
 const Me = async (req, res) => {
     try {
-        const hotel = await hotelModel.findOne({ where: { pk_hotel_id: req.user.fk_hotel_id } });
+        const hotel = req.user.fk_hotel_id ? await hotelModel.findOne({ where: { pk_hotel_id: req.user.fk_hotel_id } }) : null;
         const staff = await staffModel.findOne({ where: { pk_staff_id: req.user.pk_staff_id } });
         return ResponseService.success(res, "Success", userDto(staff, { name: req.user.role }, hotel));
+    } catch (error) {
+        return ResponseService.error(res, error.message);
+    }
+};
+
+const UpdateProfile = async (req, res) => {
+    try {
+        const { staff_name } = req.body;
+        if (isBlank(staff_name)) return ResponseService.badRequest(res, "Name is required");
+        const staff = await staffModel.findOne({ where: { pk_staff_id: req.user.pk_staff_id, is_deleted: false } });
+        if (!staff) return ResponseService.notFound(res, "User not found");
+        await staff.update({ staff_name: staff_name.trim().slice(0, 100) });
+        const hotel = req.user.fk_hotel_id ? await hotelModel.findOne({ where: { pk_hotel_id: req.user.fk_hotel_id } }) : null;
+        return ResponseService.success(res, "Profile updated successfully", userDto(staff, { name: req.user.role }, hotel));
     } catch (error) {
         return ResponseService.error(res, error.message);
     }
@@ -88,7 +108,7 @@ const ChangePassword = async (req, res) => {
 /** Naya hotel + uska owner login ek saath (SaaS signup) */
 const RegisterHotel = async (req, res) => {
     try {
-        const { hotel_name, phone_number, hotel_address, owner_name, email, password } = req.body;
+        const { hotel_name, phone_number, hotel_address, owner_name, email, password, city, whatsapp_number, latitude, longitude } = req.body;
         if (isBlank(hotel_name)) return ResponseService.badRequest(res, "Hotel name is required");
         if (isBlank(phone_number)) return ResponseService.badRequest(res, "Phone number is required");
         if (isBlank(hotel_address)) return ResponseService.badRequest(res, "Hotel address is required");
@@ -105,17 +125,29 @@ const RegisterHotel = async (req, res) => {
         const ownerRole = await roleModel.findOne({ where: { name: "owner", is_deleted: false } });
         if (!ownerRole) return ResponseService.error(res, "Roles are not set up. Run: npm run seed");
 
+        const freePlan = await planModel.findOne({ where: { plan_code: "free" } });
         const base = slugify(hotel_name);
         let slug = base;
         for (let n = 2; await hotelModel.findOne({ where: { hotel_slug: slug } }); n++) slug = `${base}-${n}`;
 
+        const la = !isBlank(latitude) && Number.isFinite(Number(latitude)) ? Number(latitude) : null;
+        const lo = !isBlank(longitude) && Number.isFinite(Number(longitude)) ? Number(longitude) : null;
+
         const { hotel, staff } = await dbConnect.transaction(async (t) => {
             const hotel = await hotelModel.create({
                 hotel_name: hotel_name.trim(),
+                owner_name: owner_name.trim(),
+                city: isBlank(city) ? null : String(city).trim().slice(0, 80),
+                whatsapp_number: isBlank(whatsapp_number) ? null : String(whatsapp_number).trim().slice(0, 20),
                 phone_number: String(phone_number).trim(),
                 hotel_address: hotel_address.trim(),
                 hotel_slug: slug,
+                latitude: la,
+                longitude: lo,
+                fk_plan_id: freePlan?.pk_plan_id ?? null,
             }, { transaction: t });
+
+            await seedDefaultStages(hotel.pk_hotel_id, t);
             await paymentMethodModel.bulkCreate(
                 DEFAULT_PAYMENT_METHODS.map((m, i) => ({ ...m, fk_hotel_id: hotel.pk_hotel_id, sort_order: i })),
                 { transaction: t },
@@ -139,4 +171,4 @@ const RegisterHotel = async (req, res) => {
     }
 };
 
-export { Login, Me, ChangePassword, RegisterHotel };
+export { Login, Me, UpdateProfile, ChangePassword, RegisterHotel };

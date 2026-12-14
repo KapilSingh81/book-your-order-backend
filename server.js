@@ -21,6 +21,9 @@ import billRouter from "./routes/billRoutes.js";
 import alertRouter from "./routes/alertRoutes.js";
 import publicRouter from "./routes/publicRoutes.js";
 import pushRouter from "./routes/pushRoutes.js";
+import superAdminRouter from "./routes/superAdminRoutes.js";
+import complaintRouter from "./routes/complaintRoutes.js";
+import supportRouter from "./routes/supportRoutes.js";
 import { initPush, checkStaleOrders } from "./services/push.js";
 
 dotenv.config();
@@ -57,6 +60,9 @@ app.use("/api/bill", billRouter);
 app.use("/api/alert", alertRouter);
 app.use("/api/push", pushRouter);
 app.use("/api/public", publicRouter);
+app.use("/api/super-admin", superAdminRouter);
+app.use("/api/complaint", complaintRouter);
+app.use("/api/support", supportRouter);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

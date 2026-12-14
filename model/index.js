@@ -10,12 +10,28 @@ import { billModel } from "./billModel.js";
 import { alertModel } from "./alertModel.js";
 import { paymentMethodModel } from "./paymentMethodModel.js";
 import { pushSubscriptionModel } from "./pushModel.js";
+import { orderStageModel } from "./orderStageModel.js";
+import { planModel } from "./planModel.js";
+import { subscriptionModel } from "./subscriptionModel.js";
+import { complaintModel } from "./complaintModel.js";
+import { supportTicketModel } from "./supportTicketModel.js";
 
 // constraints: false -> purane data ke saath sync({ alter }) me FK error nahi aata, check controllers me hota hai
 const fk = (name, extra = {}) => ({ foreignKey: name, constraints: false, ...extra });
 
 staffModel.belongsTo(roleModel, fk("fk_role_id", { as: "role", targetKey: "id" }));
 staffModel.belongsTo(hotelModel, fk("fk_hotel_id", { as: "hotel" }));
+
+hotelModel.belongsTo(planModel, fk("fk_plan_id", { as: "plan" }));
+hotelModel.hasMany(orderStageModel, fk("fk_hotel_id", { as: "stages" }));
+orderStageModel.belongsTo(hotelModel, fk("fk_hotel_id", { as: "hotel" }));
+
+subscriptionModel.belongsTo(hotelModel, fk("fk_hotel_id", { as: "hotel" }));
+subscriptionModel.belongsTo(planModel, fk("fk_plan_id", { as: "plan" }));
+
+complaintModel.belongsTo(hotelModel, fk("fk_hotel_id", { as: "hotel" }));
+complaintModel.belongsTo(tableModel, fk("fk_table_id", { as: "table" }));
+supportTicketModel.belongsTo(hotelModel, fk("fk_hotel_id", { as: "hotel" }));
 
 categoryModel.hasMany(dishModel, fk("fk_category_id", { as: "dishes" }));
 dishModel.belongsTo(categoryModel, fk("fk_category_id", { as: "category" }));
@@ -40,4 +56,5 @@ export {
     hotelModel, roleModel, staffModel, categoryModel, dishModel, dishPortionModel,
     tableModel, tableSessionModel, guestModel, orderModel, orderItemModel,
     billModel, alertModel, paymentMethodModel, pushSubscriptionModel,
+    orderStageModel, planModel, subscriptionModel, complaintModel, supportTicketModel,
 };

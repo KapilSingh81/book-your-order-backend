@@ -4,6 +4,7 @@ import { dbConnect } from "../config/db.config.js";
 import ResponseService from "../utils/httpService.js";
 import { tableModel, tableSessionModel, orderModel, alertModel } from "../model/index.js";
 import { hotelIdOf, toId, toInt, isBlank } from "../utils/hotelScope.js";
+import { checkLimit } from "../services/planLimits.js";
 
 const newToken = () => crypto.randomBytes(6).toString("base64url").replace(/[-_]/g, "x").slice(0, 8).toLowerCase();
 
@@ -50,6 +51,9 @@ const createRange = async (req, res) => {
             if (!have.has(n)) rows.push({ fk_hotel_id: hotelId, table_number: n, seats, qr_token: newToken() });
         }
         if (!rows.length) return ResponseService.conflict(res, "Those tables already exist");
+
+        const limitErr = await checkLimit(hotelId, "table", rows.length);
+        if (limitErr) return ResponseService.forbidden(res, limitErr.message);
 
         const created = await tableModel.bulkCreate(rows);
         return ResponseService.created(res, `${created.length} table(s) added`, created.map(dto));

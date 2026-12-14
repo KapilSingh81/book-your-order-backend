@@ -23,6 +23,33 @@ export const hotelModel = dbConnect.define("hotel_master", {
     // Order / bill number ke counters (har hotel ke apne)
     order_seq: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1000 },
     bill_seq: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1000 },
+
+    // SaaS & Onboarding fields
+    owner_name: { type: DataTypes.STRING(100), allowNull: true },
+    city: { type: DataTypes.STRING(80), allowNull: true },
+    cover_image: { type: DataTypes.STRING, allowNull: true },
+    is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+    whatsapp_number: { type: DataTypes.STRING(20), allowNull: true },
+    whatsapp_notify_enabled: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+    google_rating: { type: DataTypes.DECIMAL(2, 1), allowNull: false, defaultValue: 4.5 },
+    google_reviews_count: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+    fk_plan_id: { type: DataTypes.INTEGER, allowNull: true },
+    plan_expires_at: { type: DataTypes.DATE, allowNull: true },
+
+    // Per-hotel dynamic feature toggles & customization
+    require_qr_token: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+    allow_customer_pay: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+    allow_customer_edit: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+    allow_customer_cancel: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+    allow_customer_table_switch: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+    default_lang: { type: DataTypes.STRING(5), allowNull: false, defaultValue: "en" },
+    currency_code: { type: DataTypes.STRING(8), allowNull: false, defaultValue: "INR" },
+    currency_symbol: { type: DataTypes.STRING(8), allowNull: false, defaultValue: "₹" },
+    tax_label: { type: DataTypes.STRING(20), allowNull: false, defaultValue: "GST" },
+    split_tax: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+    service_charge_rate: { type: DataTypes.DECIMAL(5, 4), allowNull: false, defaultValue: 0 },
+    theme_config: { type: DataTypes.TEXT, allowNull: true },
+    portal_content: { type: DataTypes.TEXT, allowNull: true },
 }, {
     // tableName jaan boojh kar nahi diya: pehle ki tarah "hotel_masters" hi rahe, purana data na chhute
     timestamps: true,

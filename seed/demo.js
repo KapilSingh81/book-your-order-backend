@@ -7,9 +7,10 @@ import bcrypt from "bcrypt";
 import crypto from "crypto";
 import { dbConnect } from "../config/db.config.js";
 import {
-    hotelModel, roleModel, staffModel, categoryModel, dishModel, dishPortionModel, tableModel, paymentMethodModel,
+    hotelModel, roleModel, staffModel, categoryModel, dishModel, dishPortionModel, tableModel, paymentMethodModel, planModel,
 } from "../model/index.js";
 import { DEFAULT_PAYMENT_METHODS } from "../model/paymentMethodModel.js";
+import { seedDefaultStages } from "../model/orderStageModel.js";
 import { seedRoles } from "./roles.js";
 
 const CATS = [
@@ -76,13 +77,18 @@ if (hotel) {
     process.exit(0);
 }
 
+const annualPlan = await planModel.findOne({ where: { plan_code: "annual" } });
 hotel = await hotelModel.create({
     hotel_name: "Hotel Sunrise", hotel_slug: "hotel-sunrise", tagline: "Family restaurant, Jaipur",
+    owner_name: "Ramesh", city: "Jaipur",
     phone_number: "+91 141 400 0000", hotel_address: "12 Station Road, Jaipur 302001",
     GSTIN: "08AAAAA0000A1Z5", tax_rate: 0.05, website: process.env.PUBLIC_SITE_URL || null,
+    fk_plan_id: annualPlan?.pk_plan_id ?? null,
+    plan_expires_at: new Date(Date.now() + 365 * 86400000),
 });
 const hid = hotel.pk_hotel_id;
 
+await seedDefaultStages(hid);
 await paymentMethodModel.bulkCreate(DEFAULT_PAYMENT_METHODS.map((m, i) => ({ ...m, fk_hotel_id: hid, sort_order: i })));
 
 const catId = {};

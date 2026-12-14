@@ -6,7 +6,8 @@
   "scripts": {
     "serve": "nodemon server.js",
     "start": "node server.js",
-    "seed": "node seed/demo.js"
+    "seed": "node seed/demo.js",
+    "seed:superadmin": "node seed/superadmin.js"
   },
   "keywords": [],
   "author": "",

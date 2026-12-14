@@ -4,6 +4,7 @@ import { Op, fn, col, where as sqlWhere } from "sequelize";
 import ResponseService from "../utils/httpService.js";
 import { staffModel, roleModel } from "../model/index.js";
 import { hotelIdOf, toId, isBlank } from "../utils/hotelScope.js";
+import { checkLimit } from "../services/planLimits.js";
 
 const SALT_ROUNDS = 10;
 const MIN_PASSWORD = 8;
@@ -34,6 +35,11 @@ const create = async (req, res) => {
 
         const role = await roleModel.findOne({ where: { id: roleId, is_deleted: false, status: true } });
         if (!role) return ResponseService.notFound(res, "Role not found");
+
+        if (String(role.name).toLowerCase() !== "owner") {
+            const limitErr = await checkLimit(hotelId, "staff", 1);
+            if (limitErr) return ResponseService.forbidden(res, limitErr.message);
+        }
 
         // Email poori system me ek hi baar (login isi se hoga), deleted staff ka bhi count hota hai
         const exists = await staffModel.findOne({ where: { [Op.and]: [sameEmail(email)] } });

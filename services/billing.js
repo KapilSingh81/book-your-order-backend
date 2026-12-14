@@ -41,7 +41,8 @@ export const payBill = async ({ hotelId, tableId, guestClientId = null, methodCo
 
             const hotel = await hotelModel.findOne({ where: { pk_hotel_id: hotelId }, transaction: t, lock: t.LOCK.UPDATE });
             const rate = Number(hotel.tax_rate);
-            const totals = totalsOf(subtotal, rate);
+            const scRate = Number(hotel.service_charge_rate || 0);
+            const totals = totalsOf(subtotal, rate, scRate);
             const seq = hotel.bill_seq + 1;
             await hotel.update({ bill_seq: seq }, { transaction: t });
 
@@ -51,7 +52,11 @@ export const payBill = async ({ hotelId, tableId, guestClientId = null, methodCo
                 fk_guest_id: guest?.pk_guest_id ?? null,
                 guest_name: guest ? guestLabel(guest) : "",
                 method_code: method.method_code, method_name: method.method_name,
-                subtotal: totals.subtotal, tax_rate: rate, tax: totals.tax, total: totals.total,
+                subtotal: totals.subtotal,
+                service_charge_rate: scRate,
+                service_charge: totals.serviceCharge,
+                tax_label: hotel.tax_label || "GST",
+                tax_rate: rate, tax: totals.tax, total: totals.total,
                 paid_at: new Date(), fk_staff_id: staffId,
             }, { transaction: t });
 

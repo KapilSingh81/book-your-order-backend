@@ -50,9 +50,11 @@ export const mergeLines = (orders) => {
     return [...merged.values()];
 };
 
-export const totalsOf = (subtotal, rate) => {
-    const tax = money(subtotal * rate);
-    return { subtotal: money(subtotal), tax, total: money(subtotal + tax) };
+export const totalsOf = (subtotal, rate, serviceRate = 0) => {
+    const sub = money(subtotal);
+    const serviceCharge = money(sub * Number(serviceRate || 0));
+    const tax = money((sub + serviceCharge) * Number(rate || 0));
+    return { subtotal: sub, serviceCharge, tax, total: money(sub + serviceCharge + tax) };
 };
 
 export const receiptDto = (b, tableNo, orders, clientIdOf) => ({
@@ -65,8 +67,14 @@ export const receiptDto = (b, tableNo, orders, clientIdOf) => ({
     paidAt: new Date(b.paid_at).getTime(),
     method: b.method_code,
     methodName: b.method_name,
+    taxLabel: b.tax_label || "GST",
     lines: mergeLines(orders),
-    totals: { subtotal: Number(b.subtotal), tax: Number(b.tax), total: Number(b.total) },
+    totals: {
+        subtotal: Number(b.subtotal),
+        serviceCharge: Number(b.service_charge || 0),
+        tax: Number(b.tax),
+        total: Number(b.total),
+    },
 });
 
 /**

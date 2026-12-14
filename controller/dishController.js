@@ -5,6 +5,7 @@ import { dbConnect } from "../config/db.config.js";
 import ResponseService from "../utils/httpService.js";
 import { dishModel, dishPortionModel, categoryModel, hotelModel } from "../model/index.js";
 import { hotelIdOf, toId, isBlank, toBool, toInt } from "../utils/hotelScope.js";
+import { checkLimit } from "../services/planLimits.js";
 
 const UPLOAD_DIR = "uploads";
 
@@ -109,6 +110,9 @@ const create = async (req, res) => {
 
         const hotel = await hotelModel.findOne({ where: { pk_hotel_id: hotelId, is_deleted: false } });
         if (!hotel) return fail(ResponseService.notFound, "Hotel not found");
+
+        const limitErr = await checkLimit(hotelId, "dish", 1);
+        if (limitErr) return fail(ResponseService.forbidden, limitErr.message);
 
         const category = await categoryModel.findOne({ where: { pk_category_id: categoryId, fk_hotel_id: hotelId, is_deleted: false } });
         if (!category) return fail(ResponseService.notFound, "Category not found for this hotel");

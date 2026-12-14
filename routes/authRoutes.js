@@ -1,5 +1,5 @@
 import express from "express";
-import { Login, Me, ChangePassword, RegisterHotel } from "../controller/authController.js";
+import { Login, Me, UpdateProfile, ChangePassword, RegisterHotel } from "../controller/authController.js";
 import Auth from "../middleware/auth.js";
 
 const authRouter = express.Router();
@@ -78,6 +78,7 @@ authRouter.post("/register-hotel", RegisterHotel);
  *         description: Not logged in
  */
 authRouter.get("/me", Auth, Me);
+authRouter.put("/profile", Auth, UpdateProfile);
 
 /**
  * @swagger

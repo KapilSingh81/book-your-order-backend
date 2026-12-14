@@ -1,8 +1,8 @@
 import { DataTypes } from "sequelize";
 import { dbConnect } from "../config/db.config.js";
 
-/** Sirf teen status: placed (order aaya) -> preparing -> served */
-export const ORDER_STATUS = ["placed", "preparing", "served"];
+/** Default statuses (hotel_order_stage table me customize ho sakte hain) */
+export const ORDER_STATUS = ["placed", "preparing", "shipped", "served"];
 
 export const orderModel = dbConnect.define("order_master", {
     pk_order_id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
@@ -13,7 +13,7 @@ export const orderModel = dbConnect.define("order_master", {
     fk_guest_id: { type: DataTypes.INTEGER, allowNull: false },
     round: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
     note: { type: DataTypes.STRING(200), allowNull: true },
-    status: { type: DataTypes.STRING(12), allowNull: false, defaultValue: "placed", validate: { isIn: [ORDER_STATUS] } },
+    status: { type: DataTypes.STRING(32), allowNull: false, defaultValue: "placed" },
     status_at: { type: DataTypes.DATE, allowNull: false, defaultValue: DataTypes.NOW },
     via_qr: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
     // Phone ek hi order do baar bheje (retry / network toot jaye) to bhi order ek hi bane

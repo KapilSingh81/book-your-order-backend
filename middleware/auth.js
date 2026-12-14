@@ -5,6 +5,7 @@ import { staffModel, roleModel, hotelModel } from "../model/index.js";
 /**
  * Login check. Header: Authorization: Bearer <token>
  * Pass hone par req.user me staff aur uska hotel (fk_hotel_id) aa jata hai.
+ * super_admin ke liye fk_hotel_id null hota hai.
  */
 const Auth = async (req, res, next) => {
     try {
@@ -30,8 +31,12 @@ const Auth = async (req, res, next) => {
         if (!staff) return ResponseService.unauthorized(res, "User not found");
         if (!staff.status) return ResponseService.unauthorized(res, "Your account is inactive, contact the owner");
 
-        const hotel = await hotelModel.findOne({ where: { pk_hotel_id: staff.fk_hotel_id, is_deleted: false } });
-        if (!hotel) return ResponseService.unauthorized(res, "Hotel not found");
+        const role = String(staff.role?.name ?? "").toLowerCase();
+        if (role !== "super_admin") {
+            const hotel = await hotelModel.findOne({ where: { pk_hotel_id: staff.fk_hotel_id, is_deleted: false } });
+            if (!hotel) return ResponseService.unauthorized(res, "Hotel not found");
+            if (hotel.is_active === false) return ResponseService.forbidden(res, "Your hotel account is currently paused. Contact platform support.");
+        }
 
         req.user = {
             pk_staff_id: staff.pk_staff_id,
@@ -39,7 +44,7 @@ const Auth = async (req, res, next) => {
             fk_role_id: staff.fk_role_id,
             staff_name: staff.staff_name,
             email: staff.email,
-            role: String(staff.role?.name ?? "").toLowerCase(),
+            role,
         };
         next();
     } catch (error) {
@@ -48,11 +53,17 @@ const Auth = async (req, res, next) => {
     }
 };
 
-/** Role check: router.use(Auth, allow("owner", "counter")). Owner ko hamesha ijazat hai */
+/** Role check: router.use(Auth, allow("owner", "counter")). Owner ko hotel routes par hamesha ijazat hai */
 export const allow = (...roles) => (req, res, next) => {
     const role = req.user?.role;
     if (role === "owner" || roles.includes(role)) return next();
     return ResponseService.forbidden(res, "You do not have permission to do this");
+};
+
+/** Strictly Super Admin only (owner bypass allowed nahi hai) */
+export const onlySuperAdmin = (req, res, next) => {
+    if (req.user?.role === "super_admin") return next();
+    return ResponseService.forbidden(res, "Super Admin access required");
 };
 
 export default Auth;

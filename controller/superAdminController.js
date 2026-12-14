@@ -1,0 +1,387 @@
+import { Op } from "sequelize";
+import ResponseService from "../utils/httpService.js";
+import {
+    hotelModel, planModel, subscriptionModel, billModel, orderModel,
+    complaintModel, supportTicketModel, staffModel, tableModel, dishModel,
+} from "../model/index.js";
+import { toId, toBool, toInt, isBlank, slugify } from "../utils/hotelScope.js";
+
+const DAY_MS = 86400000;
+
+const expiryInfo = (hotel, plan) => {
+    const now = Date.now();
+    if (!hotel.plan_expires_at || plan?.plan_code === "free") {
+        return { days_left: null, is_expired: false, is_expiring_soon: false };
+    }
+    const diff = new Date(hotel.plan_expires_at).getTime() - now;
+    const days_left = Math.ceil(diff / DAY_MS);
+    return {
+        days_left,
+        is_expired: diff < 0,
+        is_expiring_soon: diff >= 0 && days_left <= 7,
+    };
+};
+
+const dashboard = async (req, res) => {
+    try {
+        const soonDays = Math.min(90, Math.max(1, toInt(req.query.expiringDays, 7)));
+        const now = new Date();
+        const soonCutoff = new Date(now.getTime() + soonDays * DAY_MS);
+
+        const [
+            totalHotels, activeHotels, totalOrders, bills, activeSubs, pendingSubs,
+            openComplaints, openTickets, allHotels, plans,
+        ] = await Promise.all([
+            hotelModel.count({ where: { is_deleted: false } }),
+            hotelModel.count({ where: { is_deleted: false, is_active: true } }),
+            orderModel.count({ where: { is_void: false } }),
+            billModel.findAll({ attributes: ["total"] }),
+            subscriptionModel.findAll({ where: { status: "active" } }),
+            subscriptionModel.count({ where: { status: "pending" } }),
+            complaintModel.count({ where: { status: { [Op.ne]: "resolved" } } }),
+            supportTicketModel.count({ where: { status: { [Op.in]: ["open", "in_progress"] } } }),
+            hotelModel.findAll({
+                where: { is_deleted: false },
+                include: [{ model: planModel, as: "plan", attributes: ["pk_plan_id", "plan_name", "plan_code", "price"] }],
+                order: [["pk_hotel_id", "DESC"]],
+            }),
+            planModel.findAll({ order: [["price", "ASC"]] }),
+        ]);
+
+        let expiringSoonCount = 0;
+        let expiredCount = 0;
+        const expiringHotels = [];
+        for (const h of allHotels) {
+            const info = expiryInfo(h, h.plan);
+            if (info.is_expired) expiredCount++;
+            else if (info.is_expiring_soon) expiringSoonCount++;
+
+            if (h.plan_expires_at && (info.is_expired || new Date(h.plan_expires_at) <= soonCutoff)) {
+                expiringHotels.push({
+                    pk_hotel_id: h.pk_hotel_id,
+                    hotel_name: h.hotel_name,
+                    hotel_slug: h.hotel_slug,
+                    owner_name: h.owner_name,
+                    phone_number: h.phone_number,
+                    whatsapp_number: h.whatsapp_number,
+                    city: h.city,
+                    is_active: h.is_active,
+                    fk_plan_id: h.fk_plan_id,
+                    plan_name: h.plan?.plan_name ?? "Free",
+                    plan_expires_at: h.plan_expires_at,
+                    ...info,
+                });
+            }
+        }
+        expiringHotels.sort((a, b) => new Date(a.plan_expires_at).getTime() - new Date(b.plan_expires_at).getTime());
+
+        const gmv = Math.round(bills.reduce((s, b) => s + Number(b.total), 0) * 100) / 100;
+        const planRevenue = Math.round(activeSubs.reduce((s, x) => s + Number(x.amount_paid), 0) * 100) / 100;
+
+        // Plan-wise hotel count breakdown
+        const planCounts = plans.map((p) => ({
+            pk_plan_id: p.pk_plan_id,
+            plan_name: p.plan_name,
+            plan_code: p.plan_code,
+            hotels: allHotels.filter((h) => h.fk_plan_id === p.pk_plan_id).length,
+        }));
+
+        return ResponseService.success(res, "Super admin dashboard", {
+            kpis: {
+                totalHotels,
+                activeHotels,
+                inactiveHotels: totalHotels - activeHotels,
+                expiringSoonCount,
+                expiredCount,
+                pendingUpgrades: pendingSubs,
+                totalOrders,
+                gmv,
+                planRevenue,
+                openComplaints,
+                openTickets,
+            },
+            expiringHotels,
+            planCounts,
+            recentHotels: allHotels.slice(0, 8),
+        });
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const listHotels = async (req, res) => {
+    try {
+        const q = String(req.query.q ?? "").trim();
+        const where = { is_deleted: false };
+        if (q) {
+            where[Op.or] = [
+                { hotel_name: { [Op.iLike]: `%${q}%` } },
+                { city: { [Op.iLike]: `%${q}%` } },
+                { hotel_slug: { [Op.iLike]: `%${q}%` } },
+                { owner_name: { [Op.iLike]: `%${q}%` } },
+            ];
+        }
+        if (req.query.active !== undefined && req.query.active !== "") where.is_active = toBool(req.query.active, true);
+        if (req.query.plan_id) where.fk_plan_id = toId(req.query.plan_id);
+
+        const hotels = await hotelModel.findAll({
+            where,
+            include: [{ model: planModel, as: "plan", attributes: ["pk_plan_id", "plan_name", "plan_code", "price", "duration_days"] }],
+            order: [["pk_hotel_id", "DESC"]],
+        });
+        const ids = hotels.map((h) => h.pk_hotel_id);
+        const [staffRows, tableRows, dishRows, billRows] = ids.length ? await Promise.all([
+            staffModel.findAll({ where: { fk_hotel_id: ids, is_deleted: false }, attributes: ["fk_hotel_id"] }),
+            tableModel.findAll({ where: { fk_hotel_id: ids, is_deleted: false }, attributes: ["fk_hotel_id"] }),
+            dishModel.findAll({ where: { fk_hotel_id: ids, is_deleted: false }, attributes: ["fk_hotel_id"] }),
+            billModel.findAll({ where: { fk_hotel_id: ids }, attributes: ["fk_hotel_id", "total"] }),
+        ]) : [[], [], [], []];
+
+        const countMap = (rows) => {
+            const m = new Map();
+            for (const r of rows) m.set(r.fk_hotel_id, (m.get(r.fk_hotel_id) ?? 0) + 1);
+            return m;
+        };
+        const revMap = new Map();
+        const billCountMap = new Map();
+        for (const b of billRows) {
+            billCountMap.set(b.fk_hotel_id, (billCountMap.get(b.fk_hotel_id) ?? 0) + 1);
+            revMap.set(b.fk_hotel_id, (revMap.get(b.fk_hotel_id) ?? 0) + Number(b.total));
+        }
+        const sc = countMap(staffRows), tc = countMap(tableRows), dc = countMap(dishRows);
+
+        const expiryFilter = String(req.query.expiry ?? "");
+        const result = hotels.map((h) => {
+            const info = expiryInfo(h, h.plan);
+            return {
+                ...h.toJSON(),
+                ...info,
+                staff_count: sc.get(h.pk_hotel_id) ?? 0,
+                table_count: tc.get(h.pk_hotel_id) ?? 0,
+                dish_count: dc.get(h.pk_hotel_id) ?? 0,
+                total_bills: billCountMap.get(h.pk_hotel_id) ?? 0,
+                total_revenue: Math.round((revMap.get(h.pk_hotel_id) ?? 0) * 100) / 100,
+            };
+        }).filter((h) => {
+            if (expiryFilter === "expiring_soon") return h.is_expiring_soon;
+            if (expiryFilter === "expired") return h.is_expired;
+            if (expiryFilter === "free") return h.plan?.plan_code === "free" || !h.plan;
+            return true;
+        });
+
+        return ResponseService.success(res, "Hotels retrieved", result);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const toggleHotelStatus = async (req, res) => {
+    try {
+        const id = toId(req.params.id);
+        if (!id) return ResponseService.badRequest(res, "Valid hotel id is required");
+        const hotel = await hotelModel.findOne({ where: { pk_hotel_id: id, is_deleted: false } });
+        if (!hotel) return ResponseService.notFound(res, "Hotel not found");
+        const next = req.body.is_active === undefined ? !hotel.is_active : toBool(req.body.is_active, true);
+        await hotel.update({ is_active: next });
+        return ResponseService.success(res, next ? "Hotel activated" : "Hotel paused", hotel);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const assignHotelPlan = async (req, res) => {
+    try {
+        const id = toId(req.params.id);
+        const planId = toId(req.body.plan_id);
+        if (!id || !planId) return ResponseService.badRequest(res, "Hotel id and plan id are required");
+
+        const [hotel, plan] = await Promise.all([
+            hotelModel.findOne({ where: { pk_hotel_id: id, is_deleted: false } }),
+            planModel.findOne({ where: { pk_plan_id: planId } }),
+        ]);
+        if (!hotel || !plan) return ResponseService.notFound(res, "Hotel or plan not found");
+
+        const days = toInt(req.body.custom_days, plan.duration_days);
+        const extend = toBool(req.body.extend, false);
+        const now = new Date();
+        const baseTime = extend && hotel.plan_expires_at && new Date(hotel.plan_expires_at).getTime() > now.getTime()
+            ? new Date(hotel.plan_expires_at).getTime()
+            : now.getTime();
+        const ends = days > 0 ? new Date(baseTime + days * DAY_MS) : null;
+
+        await hotel.update({ fk_plan_id: plan.pk_plan_id, plan_expires_at: ends });
+        await subscriptionModel.update(
+            { status: "active", approved_by: req.user.pk_staff_id },
+            { where: { fk_hotel_id: hotel.pk_hotel_id, status: "pending" } },
+        );
+        await subscriptionModel.create({
+            fk_hotel_id: hotel.pk_hotel_id,
+            fk_plan_id: plan.pk_plan_id,
+            amount_paid: req.body.amount_paid ?? plan.price,
+            billing_cycle: plan.plan_code,
+            payment_mode: req.body.payment_mode || "manual",
+            payment_ref: req.body.payment_ref || (extend ? "Renewed by Super Admin" : "Assigned by Super Admin"),
+            starts_at: now,
+            ends_at: ends,
+            status: "active",
+            approved_by: req.user.pk_staff_id,
+        });
+        return ResponseService.success(res, `${extend ? "Renewed" : "Assigned"} ${plan.plan_name} for ${hotel.hotel_name}`, hotel);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const listSubscriptions = async (req, res) => {
+    try {
+        const rows = await subscriptionModel.findAll({
+            include: [
+                { model: hotelModel, as: "hotel", attributes: ["pk_hotel_id", "hotel_name", "hotel_slug", "city"] },
+                { model: planModel, as: "plan", attributes: ["pk_plan_id", "plan_name", "plan_code", "duration_days", "price"] },
+            ],
+            order: [["pk_sub_id", "DESC"]],
+            limit: 150,
+        });
+        return ResponseService.success(res, "Subscriptions retrieved", rows);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const approveSubscription = async (req, res) => {
+    try {
+        const id = toId(req.params.id);
+        if (!id) return ResponseService.badRequest(res, "Valid subscription id is required");
+        const sub = await subscriptionModel.findOne({ where: { pk_sub_id: id } });
+        if (!sub) return ResponseService.notFound(res, "Subscription not found");
+
+        const plan = await planModel.findOne({ where: { pk_plan_id: sub.fk_plan_id } });
+        const now = new Date();
+        const ends = plan && plan.duration_days > 0 ? new Date(now.getTime() + plan.duration_days * DAY_MS) : null;
+
+        await sub.update({ status: "active", starts_at: now, ends_at: ends, approved_by: req.user.pk_staff_id });
+        await hotelModel.update({ fk_plan_id: sub.fk_plan_id, plan_expires_at: ends }, { where: { pk_hotel_id: sub.fk_hotel_id } });
+        return ResponseService.success(res, "Subscription approved & hotel plan activated", sub);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const listPlans = async (req, res) => {
+    try {
+        const rows = await planModel.findAll({ order: [["price", "ASC"], ["pk_plan_id", "ASC"]] });
+        return ResponseService.success(res, "Plans retrieved", rows);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const savePlan = async (req, res) => {
+    try {
+        const id = toId(req.params.id);
+        const { plan_name, plan_code, description, duration_days, price, max_staff, max_tables, max_dishes, whatsapp_enabled, custom_theme_enabled, is_active } = req.body;
+        if (isBlank(plan_name)) return ResponseService.badRequest(res, "Plan name is required");
+
+        const payload = {
+            plan_name: String(plan_name).trim().slice(0, 60),
+            description: isBlank(description) ? null : String(description).trim().slice(0, 200),
+            duration_days: Math.max(0, toInt(duration_days, 30)),
+            price: Math.max(0, Number(price ?? 0)),
+            max_staff: Math.max(1, toInt(max_staff, 1)),
+            max_tables: Math.max(1, toInt(max_tables, 1)),
+            max_dishes: Math.max(1, toInt(max_dishes, 3)),
+            whatsapp_enabled: toBool(whatsapp_enabled, false),
+            custom_theme_enabled: toBool(custom_theme_enabled, true),
+            is_active: toBool(is_active, true),
+        };
+
+        if (id) {
+            const plan = await planModel.findOne({ where: { pk_plan_id: id } });
+            if (!plan) return ResponseService.notFound(res, "Plan not found");
+            await plan.update(payload);
+            return ResponseService.success(res, "Plan updated", plan);
+        }
+
+        const code = slugify(plan_code || plan_name).replace(/-/g, "_").slice(0, 30);
+        const exists = await planModel.findOne({ where: { plan_code: code } });
+        if (exists) return ResponseService.conflict(res, "Plan code already exists");
+        const created = await planModel.create({ ...payload, plan_code: code });
+        return ResponseService.created(res, "Plan created", created);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const listComplaints = async (req, res) => {
+    try {
+        const rows = await complaintModel.findAll({
+            include: [{ model: hotelModel, as: "hotel", attributes: ["hotel_name", "hotel_slug"] }],
+            order: [["pk_complaint_id", "DESC"]],
+            limit: 150,
+        });
+        return ResponseService.success(res, "Complaints retrieved", rows);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const updateComplaint = async (req, res) => {
+    try {
+        const id = toId(req.params.id);
+        if (!id) return ResponseService.badRequest(res, "Valid complaint id is required");
+        const row = await complaintModel.findOne({ where: { pk_complaint_id: id } });
+        if (!row) return ResponseService.notFound(res, "Complaint not found");
+        const changes = {};
+        if (req.body.status !== undefined && ["open", "in_review", "resolved"].includes(req.body.status)) {
+            changes.status = req.body.status;
+        }
+        if (req.body.resolution_note !== undefined) {
+            changes.resolution_note = isBlank(req.body.resolution_note) ? null : String(req.body.resolution_note).trim().slice(0, 1000);
+        }
+        await row.update(changes);
+        return ResponseService.success(res, "Complaint updated", row);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const listSupport = async (req, res) => {
+    try {
+        const rows = await supportTicketModel.findAll({
+            include: [{ model: hotelModel, as: "hotel", attributes: ["hotel_name", "hotel_slug"] }],
+            order: [["pk_ticket_id", "DESC"]],
+            limit: 150,
+        });
+        return ResponseService.success(res, "Support tickets retrieved", rows);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const updateSupport = async (req, res) => {
+    try {
+        const id = toId(req.params.id);
+        if (!id) return ResponseService.badRequest(res, "Valid ticket id is required");
+        const row = await supportTicketModel.findOne({ where: { pk_ticket_id: id } });
+        if (!row) return ResponseService.notFound(res, "Ticket not found");
+
+        const { status, admin_reply } = req.body;
+        const changes = {};
+        if (status !== undefined) {
+            if (!["open", "in_progress", "resolved", "closed"].includes(status)) return ResponseService.badRequest(res, "Invalid status");
+            changes.status = status;
+            if (status === "resolved" || status === "closed") changes.resolved_at = new Date();
+        }
+        if (admin_reply !== undefined) changes.admin_reply = isBlank(admin_reply) ? null : String(admin_reply).trim().slice(0, 2000);
+        await row.update(changes);
+        return ResponseService.success(res, "Ticket updated", row);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+export {
+    dashboard, listHotels, toggleHotelStatus, assignHotelPlan,
+    listSubscriptions, approveSubscription,
+    listPlans, savePlan, listComplaints, updateComplaint, listSupport, updateSupport,
+};
