@@ -1,3 +1,5 @@
+import fs from "fs";
+import path from "path";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcrypt";
 import validator from "validator";
@@ -11,6 +13,7 @@ import { isBlank, slugify } from "../utils/hotelScope.js";
 
 const SALT_ROUNDS = 10;
 const MIN_PASSWORD = 8;
+const removeFile = (filename) => { if (filename) fs.unlink(path.join("uploads", filename), () => {}); };
 const sameEmail = (email) => sqlWhere(fn("lower", col("email")), email.trim().toLowerCase());
 
 const signToken = (staff) =>
@@ -107,23 +110,26 @@ const ChangePassword = async (req, res) => {
 
 /** Naya hotel + uska owner login ek saath (SaaS signup) */
 const RegisterHotel = async (req, res) => {
+    const logo = req.files?.logo?.[0] ?? null;
+    const cover = req.files?.cover_image?.[0] ?? null;
+    const fail = (fn_, message) => { removeFile(logo?.filename); removeFile(cover?.filename); return fn_(res, message); };
     try {
         const { hotel_name, phone_number, hotel_address, owner_name, email, password, city, whatsapp_number, latitude, longitude } = req.body;
-        if (isBlank(hotel_name)) return ResponseService.badRequest(res, "Hotel name is required");
-        if (isBlank(phone_number)) return ResponseService.badRequest(res, "Phone number is required");
-        if (isBlank(hotel_address)) return ResponseService.badRequest(res, "Hotel address is required");
-        if (isBlank(owner_name)) return ResponseService.badRequest(res, "Owner name is required");
-        if (isBlank(email) || !validator.isEmail(String(email).trim())) return ResponseService.badRequest(res, "Please enter a valid email");
+        if (isBlank(hotel_name)) return fail(ResponseService.badRequest, "Hotel name is required");
+        if (isBlank(phone_number)) return fail(ResponseService.badRequest, "Phone number is required");
+        if (isBlank(hotel_address)) return fail(ResponseService.badRequest, "Hotel address is required");
+        if (isBlank(owner_name)) return fail(ResponseService.badRequest, "Owner name is required");
+        if (isBlank(email) || !validator.isEmail(String(email).trim())) return fail(ResponseService.badRequest, "Please enter a valid email");
         if (isBlank(password) || String(password).length < MIN_PASSWORD) {
-            return ResponseService.badRequest(res, `Password must be at least ${MIN_PASSWORD} characters`);
+            return fail(ResponseService.badRequest, `Password must be at least ${MIN_PASSWORD} characters`);
         }
 
         if (await staffModel.findOne({ where: { [Op.and]: [sameEmail(email)] } })) {
-            return ResponseService.conflict(res, "Email already exists");
+            return fail(ResponseService.conflict, "Email already exists");
         }
 
         const ownerRole = await roleModel.findOne({ where: { name: "owner", is_deleted: false } });
-        if (!ownerRole) return ResponseService.error(res, "Roles are not set up. Run: npm run seed");
+        if (!ownerRole) return fail(ResponseService.error, "Roles are not set up. Run: npm run seed");
 
         const freePlan = await planModel.findOne({ where: { plan_code: "free" } });
         const base = slugify(hotel_name);
@@ -142,6 +148,8 @@ const RegisterHotel = async (req, res) => {
                 phone_number: String(phone_number).trim(),
                 hotel_address: hotel_address.trim(),
                 hotel_slug: slug,
+                logo: logo?.filename ?? null,
+                cover_image: cover?.filename ?? null,
                 latitude: la,
                 longitude: lo,
                 fk_plan_id: freePlan?.pk_plan_id ?? null,
@@ -167,7 +175,7 @@ const RegisterHotel = async (req, res) => {
             token: signToken(staff),
         });
     } catch (error) {
-        return ResponseService.error(res, error.message);
+        return fail(ResponseService.error, error.message);
     }
 };
 

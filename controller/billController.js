@@ -4,6 +4,7 @@ import { tableModel, billModel, orderModel, orderItemModel, guestModel } from ".
 import { hotelIdOf, toInt, isBlank } from "../utils/hotelScope.js";
 import { payBill } from "../services/billing.js";
 import { receiptDto, startOfToday } from "../utils/serialize.js";
+import { emitHotelUpdate } from "../services/events.js";
 
 /** Counter se payment: ek guest ka alag bill (guest_id) ya poore table ka (guest_id na bhejo) */
 const pay = async (req, res) => {
@@ -20,6 +21,7 @@ const pay = async (req, res) => {
             methodCode: req.body.method, staffId: req.user.pk_staff_id,
         });
         if (result.error) return ResponseService.badRequest(res, result.error);
+        emitHotelUpdate(hotelId, table.table_number, "bill_paid");
         return ResponseService.created(res, "Payment recorded", result.receipt);
     } catch (error) {
         return ResponseService.error(res, error.message);

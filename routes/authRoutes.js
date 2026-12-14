@@ -1,6 +1,7 @@
 import express from "express";
 import { Login, Me, UpdateProfile, ChangePassword, RegisterHotel } from "../controller/authController.js";
 import Auth from "../middleware/auth.js";
+import { upload } from "../middleware/upload.js";
 
 const authRouter = express.Router();
 
@@ -61,7 +62,11 @@ authRouter.post("/login", Login);
  *       409:
  *         description: Email already exists
  */
-authRouter.post("/register-hotel", RegisterHotel);
+authRouter.post(
+    "/register-hotel",
+    upload.fields([{ name: "logo", maxCount: 1 }, { name: "cover_image", maxCount: 1 }]),
+    RegisterHotel,
+);
 
 /**
  * @swagger

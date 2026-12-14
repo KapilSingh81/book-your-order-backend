@@ -5,6 +5,7 @@ import ResponseService from "../utils/httpService.js";
 import { tableModel, tableSessionModel, orderModel, alertModel } from "../model/index.js";
 import { hotelIdOf, toId, toInt, isBlank } from "../utils/hotelScope.js";
 import { checkLimit } from "../services/planLimits.js";
+import { emitHotelUpdate } from "../services/events.js";
 
 const newToken = () => crypto.randomBytes(6).toString("base64url").replace(/[-_]/g, "x").slice(0, 8).toLowerCase();
 
@@ -141,6 +142,7 @@ const closeTable = async (req, res) => {
                 { where: { fk_table_id: id, is_done: false }, transaction: t },
             );
         });
+        emitHotelUpdate(hotelIdOf(req), table.table_number, "table_closed");
         return ResponseService.success(res, "Table is free for the next guests");
     } catch (error) {
         if (error.code === "UNPAID") return ResponseService.badRequest(res, error.message);

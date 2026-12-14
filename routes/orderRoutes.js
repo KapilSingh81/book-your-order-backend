@@ -1,8 +1,9 @@
 import express from "express";
-import { live, setStatus, voidOrder } from "../controller/orderController.js";
+import { live, setStatus, voidOrder, streamEvents } from "../controller/orderController.js";
 import Auth, { allow } from "../middleware/auth.js";
 
 const orderRouter = express.Router();
+orderRouter.get("/events", streamEvents);
 orderRouter.use(Auth, allow("counter", "kitchen"));
 
 /**

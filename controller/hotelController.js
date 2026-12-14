@@ -140,7 +140,14 @@ const updateMine = async (req, res) => {
             if (!(sc >= 0 && sc <= 0.25)) return fail(ResponseService.badRequest, "Service charge must be between 0 and 25%");
             changes.service_charge_rate = sc;
         }
-        if (b.currency_code !== undefined) changes.currency_code = optionalText(b.currency_code)?.slice(0, 8) || "INR";
+        if (b.currency_code !== undefined) {
+            const code = optionalText(b.currency_code)?.slice(0, 8)?.toUpperCase() || "INR";
+            changes.currency_code = code;
+            if (b.currency_symbol === undefined) {
+                const symMap = { INR: "₹", USD: "$", EUR: "€", GBP: "£", AED: "AED" };
+                if (symMap[code]) changes.currency_symbol = symMap[code];
+            }
+        }
         if (b.currency_symbol !== undefined) changes.currency_symbol = optionalText(b.currency_symbol)?.slice(0, 8) || "₹";
         if (b.default_lang !== undefined && ["en", "hi"].includes(String(b.default_lang))) changes.default_lang = String(b.default_lang);
 

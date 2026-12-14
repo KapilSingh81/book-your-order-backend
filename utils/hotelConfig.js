@@ -17,7 +17,11 @@ export const DEFAULT_STEPS = [
 
 export const DEFAULT_PORTAL_CONTENT = {
     welcomeTitle: "Welcome to",
-    heroCtaText: "Order now",
+    heroTitle: "Order from your table.",
+    heroHighlight: "We bring it over.",
+    heroSubtitle: "Pick your dishes from the menu, send the order to the counter and track it until it reaches you. Pay when you are done.",
+    heroCtaText: "View the menu",
+    heroSecondaryCtaText: "How it works",
     categoriesTitle: "What are you in the mood for?",
     categoriesSubtitle: "Pick a category and jump straight to those dishes.",
     popularTitle: "Most ordered at this hotel",
@@ -69,7 +73,11 @@ export const parseContent = (raw) => {
             : DEFAULT_STEPS.map((s) => ({ ...s }));
         return {
             welcomeTitle: cleanStr(parsed.welcomeTitle, DEFAULT_PORTAL_CONTENT.welcomeTitle, 60) || DEFAULT_PORTAL_CONTENT.welcomeTitle,
+            heroTitle: cleanStr(parsed.heroTitle, DEFAULT_PORTAL_CONTENT.heroTitle, 80) || DEFAULT_PORTAL_CONTENT.heroTitle,
+            heroHighlight: cleanStr(parsed.heroHighlight, DEFAULT_PORTAL_CONTENT.heroHighlight, 80) || DEFAULT_PORTAL_CONTENT.heroHighlight,
+            heroSubtitle: cleanStr(parsed.heroSubtitle, DEFAULT_PORTAL_CONTENT.heroSubtitle, 240) || DEFAULT_PORTAL_CONTENT.heroSubtitle,
             heroCtaText: cleanStr(parsed.heroCtaText, DEFAULT_PORTAL_CONTENT.heroCtaText, 40) || DEFAULT_PORTAL_CONTENT.heroCtaText,
+            heroSecondaryCtaText: cleanStr(parsed.heroSecondaryCtaText, DEFAULT_PORTAL_CONTENT.heroSecondaryCtaText, 40) || DEFAULT_PORTAL_CONTENT.heroSecondaryCtaText,
             categoriesTitle: cleanStr(parsed.categoriesTitle, DEFAULT_PORTAL_CONTENT.categoriesTitle, 80) || DEFAULT_PORTAL_CONTENT.categoriesTitle,
             categoriesSubtitle: cleanStr(parsed.categoriesSubtitle, DEFAULT_PORTAL_CONTENT.categoriesSubtitle, 160),
             popularTitle: cleanStr(parsed.popularTitle, DEFAULT_PORTAL_CONTENT.popularTitle, 80) || DEFAULT_PORTAL_CONTENT.popularTitle,

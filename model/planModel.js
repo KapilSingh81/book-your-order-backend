@@ -8,6 +8,8 @@ export const planModel = dbConnect.define("plan_master", {
     description: { type: DataTypes.STRING(200), allowNull: true },
     duration_days: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
     price: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0 },
+    currency_code: { type: DataTypes.STRING(8), allowNull: false, defaultValue: "INR" },
+    currency_symbol: { type: DataTypes.STRING(8), allowNull: false, defaultValue: "₹" },
     max_staff: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
     max_tables: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
     max_dishes: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 3 },

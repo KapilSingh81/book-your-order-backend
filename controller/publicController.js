@@ -5,7 +5,7 @@ import ResponseService from "../utils/httpService.js";
 import {
     hotelModel, categoryModel, dishModel, dishPortionModel, tableModel, tableSessionModel,
     guestModel, orderModel, orderItemModel, paymentMethodModel, alertModel,
-    complaintModel, supportTicketModel,
+    complaintModel, supportTicketModel, dishRatingModel,
 } from "../model/index.js";
 import { toInt, isBlank } from "../utils/hotelScope.js";
 import { hotelDto, hotelStagesOf, stageDto } from "./hotelController.js";
@@ -13,6 +13,7 @@ import { methodDto } from "./paymentMethodController.js";
 import { snapshot, orderDto } from "../utils/serialize.js";
 import { payBill, guestLabel } from "../services/billing.js";
 import { notifyNewOrder, notifyAlert } from "../services/push.js";
+import { emitHotelUpdate, subscribeTable } from "../services/events.js";
 
 const UPLOAD_DIR = "uploads";
 const MAX_LINES = 40;
@@ -309,7 +310,9 @@ const placeOrder = async (req, res) => {
         });
 
         const order = await findOrder({ pk_order_id: orderId });
-        void notifyNewOrder(hotelId, order, table.table_number, guestLabel(order.guest), geo.state);
+        const gName = guestLabel(order.guest);
+        void notifyNewOrder(hotelId, order, table.table_number, gName, geo.state);
+        emitHotelUpdate(hotelId, table.table_number, "order_placed");
         return ResponseService.created(res, "Order placed", orderDto(order, table.table_number));
     } catch (e) {
         if (e.name === "SequelizeUniqueConstraintError" && req.body?.request_id) {
@@ -376,6 +379,7 @@ const updateGuestOrder = async (req, res) => {
             where: { pk_order_id: order.pk_order_id },
             include: [{ model: orderItemModel, as: "items" }, { model: guestModel, as: "guest" }],
         });
+        emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "order_updated");
         return ResponseService.success(res, "Order updated", orderDto(fresh, table.table_number));
     } catch (e) {
         return ResponseService.error(res, e.message);
@@ -410,6 +414,7 @@ const cancelGuestOrder = async (req, res) => {
 
         const reason = String(req.body.reason ?? "").trim().slice(0, 120) || "Cancelled by guest";
         await order.update({ is_void: true, void_reason: reason });
+        emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "order_cancelled");
         return ResponseService.success(res, "Order cancelled");
     } catch (e) {
         return ResponseService.error(res, e.message);
@@ -464,6 +469,10 @@ const updateGuestProfile = async (req, res) => {
             }
         });
 
+        emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "guest_updated");
+        if (targetTable.pk_table_id !== table.pk_table_id) {
+            emitHotelUpdate(hotel.pk_hotel_id, targetTable.table_number, "guest_updated");
+        }
         return ResponseService.success(res, "Guest details updated", {
             table: targetTable.table_number,
             token: targetTable.pk_table_id !== table.pk_table_id ? targetTable.qr_token : req.body.k,
@@ -485,11 +494,13 @@ const raiseAlert = async (req, res) => {
         const session = await tableSessionModel.findOne({ where: { fk_table_id: table.pk_table_id, closed_at: null } });
         const dup = await alertModel.findOne({ where: { fk_table_id: table.pk_table_id, type, is_done: false } });
         if (!dup) {
+            const gName = String(req.body.guest_name ?? "").trim().slice(0, 60);
             await alertModel.create({
                 fk_hotel_id: hotel.pk_hotel_id, fk_table_id: table.pk_table_id, fk_session_id: session?.pk_session_id ?? null,
-                type, guest_name: String(req.body.guest_name ?? "").trim().slice(0, 60),
+                type, guest_name: gName,
             });
-            void notifyAlert(hotel.pk_hotel_id, type, table.table_number, String(req.body.guest_name ?? "").trim().slice(0, 60));
+            void notifyAlert(hotel.pk_hotel_id, type, table.table_number, gName);
+            emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "alert_raised");
         }
         return ResponseService.success(res, type === "bill" ? "The counter knows you are ready to pay" : "A waiter is on the way");
     } catch (e) {
@@ -508,10 +519,25 @@ const customerPay = async (req, res) => {
 
         const result = await payBill({ hotelId: hotel.pk_hotel_id, tableId: table.pk_table_id, guestClientId: scope, methodCode: req.body.method, staffId: null });
         if (result.error) return ResponseService.badRequest(res, result.error);
+        emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "bill_paid");
         return ResponseService.created(res, "Payment received", result.receipt);
     } catch (e) {
         return ResponseService.error(res, e.message);
     }
+};
+
+export const syncHotelRating = async (hotelId) => {
+    const rated = await complaintModel.findAll({
+        where: { fk_hotel_id: hotelId, rating: { [Op.ne]: null } },
+        attributes: ["rating"],
+    });
+    if (!rated.length) return;
+    const sum = rated.reduce((s, r) => s + Number(r.rating), 0);
+    const avg = Math.round((sum / rated.length) * 10) / 10;
+    await hotelModel.update(
+        { google_rating: avg, google_reviews_count: rated.length },
+        { where: { pk_hotel_id: hotelId } },
+    );
 };
 
 // ---------- Customer Complaints & Public Support ----------
@@ -526,6 +552,7 @@ const raiseComplaint = async (req, res) => {
         const tableNo = toInt(req.body.table, null);
         const table = tableNo ? await tableModel.findOne({ where: { fk_hotel_id: hotel.pk_hotel_id, table_number: tableNo, is_deleted: false } }) : null;
         const rating = toInt(req.body.rating, null);
+        const validRating = rating && rating >= 1 && rating <= 5 ? rating : null;
 
         const row = await complaintModel.create({
             fk_hotel_id: hotel.pk_hotel_id,
@@ -535,11 +562,68 @@ const raiseComplaint = async (req, res) => {
             customer_name: isBlank(req.body.customer_name) ? "Guest" : String(req.body.customer_name).trim().slice(0, 80),
             customer_phone: isBlank(req.body.customer_phone) ? null : String(req.body.customer_phone).trim().slice(0, 20),
             category: String(req.body.category || "other").slice(0, 30),
-            rating: rating && rating >= 1 && rating <= 5 ? rating : null,
+            rating: validRating,
             message: message.slice(0, 1500),
             status: "open",
         });
+        if (validRating) await syncHotelRating(hotel.pk_hotel_id);
         return ResponseService.created(res, "Feedback submitted", row);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const rateDishes = async (req, res) => {
+    try {
+        const hotel = await hotelModel.findOne({ where: { hotel_slug: String(req.params.slug), is_deleted: false } });
+        if (!hotel) return ResponseService.notFound(res, "Hotel not found");
+        if (hotel.is_active === false) return ResponseService.forbidden(res, "This hotel is currently unavailable");
+
+        const clientId = String(req.body.client_id ?? "").trim();
+        if (!/^[A-Za-z0-9_-]{6,64}$/.test(clientId)) return ResponseService.badRequest(res, "Valid client_id is required");
+
+        const rawRatings = Array.isArray(req.body.ratings) ? req.body.ratings.slice(0, 40) : [];
+        if (!rawRatings.length) return ResponseService.badRequest(res, "Select at least one dish rating");
+
+        const dishIds = [...new Set(rawRatings.map((r) => toInt(r?.dish_id, null)).filter(Boolean))];
+        const dishes = await dishModel.findAll({
+            where: { pk_dish_id: dishIds, fk_hotel_id: hotel.pk_hotel_id, is_deleted: false },
+        });
+        const validIds = new Set(dishes.map((d) => d.pk_dish_id));
+        const updated = [];
+
+        for (const r of rawRatings) {
+            const dishId = toInt(r?.dish_id, null);
+            const score = toInt(r?.rating, null);
+            if (!dishId || !validIds.has(dishId) || !score || score < 1 || score > 5) continue;
+
+            const existing = await dishRatingModel.findOne({ where: { fk_dish_id: dishId, client_id: clientId } });
+            if (existing) await existing.update({ rating: score });
+            else await dishRatingModel.create({ fk_hotel_id: hotel.pk_hotel_id, fk_dish_id: dishId, client_id: clientId, rating: score });
+
+            const all = await dishRatingModel.findAll({ where: { fk_dish_id: dishId }, attributes: ["rating"] });
+            const avg = Math.round((all.reduce((s, x) => s + Number(x.rating), 0) / all.length) * 10) / 10;
+            await dishModel.update({ rating: avg, votes: all.length }, { where: { pk_dish_id: dishId } });
+            updated.push({ dish_id: dishId, rating: avg, votes: all.length });
+        }
+
+        return ResponseService.success(res, "Thank you for rating your dishes!", updated);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const streamEvents = async (req, res) => {
+    try {
+        const { hotel, table, error } = await resolveTable(req.params.slug, req.query.table, req.query.k);
+        if (error) return error[0](res, error[1]);
+        res.setHeader("Content-Type", "text/event-stream");
+        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Connection", "keep-alive");
+        res.flushHeaders?.();
+        res.write(`event: connected\ndata: ${JSON.stringify({ table: table.table_number })}\n\n`);
+        const unsubscribe = subscribeTable(hotel.pk_hotel_id, table.table_number, res);
+        req.on("close", unsubscribe);
     } catch (e) {
         return ResponseService.error(res, e.message);
     }
@@ -589,4 +673,5 @@ export {
     hotelsList, menu, tableState, placeOrder,
     updateGuestOrder, cancelGuestOrder, updateGuestProfile,
     raiseAlert, customerPay, raiseComplaint, myComplaints, createPublicSupport,
+    rateDishes, streamEvents,
 };

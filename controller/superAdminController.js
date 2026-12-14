@@ -279,14 +279,24 @@ const listPlans = async (req, res) => {
 const savePlan = async (req, res) => {
     try {
         const id = toId(req.params.id);
-        const { plan_name, plan_code, description, duration_days, price, max_staff, max_tables, max_dishes, whatsapp_enabled, custom_theme_enabled, is_active } = req.body;
+        const {
+            plan_name, plan_code, description, duration_days, price,
+            currency_code, currency_symbol,
+            max_staff, max_tables, max_dishes, whatsapp_enabled, custom_theme_enabled, is_active,
+        } = req.body;
         if (isBlank(plan_name)) return ResponseService.badRequest(res, "Plan name is required");
+
+        const symMap = { INR: "₹", USD: "$", EUR: "€", GBP: "£", AED: "AED" };
+        const curCode = isBlank(currency_code) ? "INR" : String(currency_code).trim().toUpperCase().slice(0, 8);
+        const curSym = isBlank(currency_symbol) ? (symMap[curCode] || "₹") : String(currency_symbol).trim().slice(0, 8);
 
         const payload = {
             plan_name: String(plan_name).trim().slice(0, 60),
             description: isBlank(description) ? null : String(description).trim().slice(0, 200),
             duration_days: Math.max(0, toInt(duration_days, 30)),
             price: Math.max(0, Number(price ?? 0)),
+            currency_code: curCode,
+            currency_symbol: curSym,
             max_staff: Math.max(1, toInt(max_staff, 1)),
             max_tables: Math.max(1, toInt(max_tables, 1)),
             max_dishes: Math.max(1, toInt(max_dishes, 3)),

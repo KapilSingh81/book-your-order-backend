@@ -1,8 +1,10 @@
+import jwt from "jsonwebtoken";
 import ResponseService from "../utils/httpService.js";
-import { orderModel, tableModel, orderItemModel, guestModel, billModel } from "../model/index.js";
+import { orderModel, tableModel, orderItemModel, guestModel, billModel, staffModel, roleModel, hotelModel } from "../model/index.js";
 import { hotelStagesOf } from "./hotelController.js";
 import { hotelIdOf, toId } from "../utils/hotelScope.js";
 import { snapshot, orderDto } from "../utils/serialize.js";
+import { emitHotelUpdate, subscribeStaff } from "../services/events.js";
 
 /**
  * Counter / kitchen ka live data: abhi khule sabhi tables ke orders, bills (aaj ke), alerts.
@@ -48,6 +50,7 @@ const setStatus = async (req, res) => {
 
         const table = await tableModel.findOne({ where: { pk_table_id: order.fk_table_id } });
         const bill = order.fk_bill_id ? await billModel.findOne({ where: { pk_bill_id: order.fk_bill_id } }) : null;
+        emitHotelUpdate(hotelId, table?.table_number ?? null, "order_status");
         return ResponseService.success(res, `Order is ${order.status}`, orderDto(order, table?.table_number ?? 0, bill?.bill_no));
     } catch (error) {
         return ResponseService.error(res, error.message);
@@ -74,10 +77,42 @@ const voidOrder = async (req, res) => {
         if (order.fk_bill_id) return ResponseService.badRequest(res, "This order is already billed");
         const reason = String(req.body?.reason ?? "").trim().slice(0, 120) || "Cancelled by the hotel";
         await order.update({ is_void: true, void_reason: reason });
+        const table = await tableModel.findOne({ where: { pk_table_id: order.fk_table_id } });
+        emitHotelUpdate(hotelId, table?.table_number ?? null, "order_voided");
         return ResponseService.success(res, "Order removed");
     } catch (error) {
         return ResponseService.error(res, error.message);
     }
 };
 
-export { live, setStatus, voidOrder };
+const streamEvents = async (req, res) => {
+    try {
+        const rawAuth = req.headers["authorization"];
+        const token = req.query.token ? String(req.query.token) : (rawAuth?.startsWith("Bearer ") ? rawAuth.slice(7) : "");
+        if (!token) return ResponseService.unauthorized(res, "Unauthorized");
+
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        const staff = await staffModel.findOne({
+            where: { pk_staff_id: decoded.id, is_deleted: false, status: true },
+            include: [{ model: roleModel, as: "role", attributes: ["name"] }],
+        });
+        const role = String(staff?.role?.name ?? "").toLowerCase();
+        if (!staff || !["owner", "counter", "kitchen"].includes(role) || !staff.fk_hotel_id) {
+            return ResponseService.forbidden(res, "Forbidden");
+        }
+        const hotel = await hotelModel.findOne({ where: { pk_hotel_id: staff.fk_hotel_id, is_deleted: false } });
+        if (!hotel || hotel.is_active === false) return ResponseService.forbidden(res, "Hotel inactive");
+
+        res.setHeader("Content-Type", "text/event-stream");
+        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Connection", "keep-alive");
+        res.flushHeaders?.();
+        res.write(`event: connected\ndata: ${JSON.stringify({ hotelId: staff.fk_hotel_id })}\n\n`);
+        const unsubscribe = subscribeStaff(staff.fk_hotel_id, res);
+        req.on("close", unsubscribe);
+    } catch {
+        return ResponseService.unauthorized(res, "Invalid or expired token");
+    }
+};
+
+export { live, setStatus, voidOrder, streamEvents };
