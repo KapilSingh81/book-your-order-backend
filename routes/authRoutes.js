@@ -1,5 +1,5 @@
 import express from "express";
-import { Login, Me, UpdateProfile, ChangePassword, RegisterHotel } from "../controller/authController.js";
+import { Login, Me, UpdateProfile, ChangePassword, RegisterHotel, Refresh } from "../controller/authController.js";
 import Auth from "../middleware/auth.js";
 import { upload } from "../middleware/upload.js";
 
@@ -35,6 +35,7 @@ const authRouter = express.Router();
  *         description: Invalid credentials
  */
 authRouter.post("/login", Login);
+authRouter.post("/refresh", Refresh);
 
 /**
  * @swagger

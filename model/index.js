@@ -16,6 +16,7 @@ import { subscriptionModel } from "./subscriptionModel.js";
 import { complaintModel } from "./complaintModel.js";
 import { supportTicketModel } from "./supportTicketModel.js";
 import { dishRatingModel } from "./dishRatingModel.js";
+import { platformConfigModel } from "./platformConfigModel.js";
 
 // constraints: false -> purane data ke saath sync({ alter }) me FK error nahi aata, check controllers me hota hai
 const fk = (name, extra = {}) => ({ foreignKey: name, constraints: false, ...extra });
@@ -61,5 +62,5 @@ export {
     tableModel, tableSessionModel, guestModel, orderModel, orderItemModel,
     billModel, alertModel, paymentMethodModel, pushSubscriptionModel,
     orderStageModel, planModel, subscriptionModel, complaintModel, supportTicketModel,
-    dishRatingModel,
+    dishRatingModel, platformConfigModel,
 };

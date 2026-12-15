@@ -92,6 +92,7 @@ const streamEvents = async (req, res) => {
         if (!token) return ResponseService.unauthorized(res, "Unauthorized");
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        if (decoded?.kind === "refresh") return ResponseService.unauthorized(res, "Invalid token");
         const staff = await staffModel.findOne({
             where: { pk_staff_id: decoded.id, is_deleted: false, status: true },
             include: [{ model: roleModel, as: "role", attributes: ["name"] }],

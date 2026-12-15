@@ -3,6 +3,7 @@ import { dbConnect } from "../config/db.config.js";
 import { roleModel, planModel, staffModel, hotelModel } from "../model/index.js";
 import { DEFAULT_PLANS } from "../model/planModel.js";
 import { seedDefaultStages } from "../model/orderStageModel.js";
+import { getPlatformConfig } from "../model/platformConfigModel.js";
 
 export const ROLES = ["super_admin", "owner", "counter", "kitchen"];
 
@@ -21,6 +22,7 @@ export const seedRoles = async () => {
     for (const p of DEFAULT_PLANS) {
         await planModel.findOrCreate({ where: { plan_code: p.plan_code }, defaults: p });
     }
+    await getPlatformConfig();
 
     // Default Super Admin (reads .env SUPER_ADMIN_EMAIL & SUPER_ADMIN_PASSWORD)
     const superRole = await roleModel.findOne({ where: { name: "super_admin", is_deleted: false } });

@@ -29,8 +29,8 @@ const Create = async (req, res) => {
 const List = async (req, res) => {
     try {
         const roles = await roleModel.findAll({
-            where: { is_deleted: false },
-            order: [['id', 'DESC']],
+            where: { is_deleted: false, status: true, name: { [Op.ne]: "super_admin" } },
+            order: [['id', 'ASC']],
         });
         return ResponseService.success(res, 'Success', roles);
     } catch (error) {

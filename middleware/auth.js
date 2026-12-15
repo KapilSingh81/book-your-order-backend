@@ -22,6 +22,9 @@ const Auth = async (req, res, next) => {
                 err.name === "TokenExpiredError" ? "Session expired - Please login again" : "Unauthorized - Invalid token",
             );
         }
+        if (decoded?.kind === "refresh") {
+            return ResponseService.unauthorized(res, "Unauthorized - Invalid token");
+        }
 
         const staff = await staffModel.findOne({
             where: { pk_staff_id: decoded.id, is_deleted: false },

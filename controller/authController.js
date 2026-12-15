@@ -9,17 +9,29 @@ import ResponseService from "../utils/httpService.js";
 import { staffModel, roleModel, hotelModel, paymentMethodModel, planModel } from "../model/index.js";
 import { DEFAULT_PAYMENT_METHODS } from "../model/paymentMethodModel.js";
 import { seedDefaultStages } from "../model/orderStageModel.js";
+import { getPlatformConfig } from "../model/platformConfigModel.js";
 import { isBlank, slugify } from "../utils/hotelScope.js";
 
 const SALT_ROUNDS = 10;
 const MIN_PASSWORD = 8;
+const ACCESS_TTL_SEC = Math.max(60, Number(process.env.JWT_ACCESS_TTL_SEC) || 3600); // 1 hour
+const SESSION_TTL_MS = Math.max(300_000, (Number(process.env.JWT_SESSION_TTL_HOURS) || 24) * 3600_000); // 1 day max session
+const refreshSecret = () => process.env.JWT_REFRESH_SECRET || `${process.env.JWT_SECRET}_refresh`;
 const removeFile = (filename) => { if (filename) fs.unlink(path.join("uploads", filename), () => {}); };
 const sameEmail = (email) => sqlWhere(fn("lower", col("email")), email.trim().toLowerCase());
 
-const signToken = (staff) =>
-    jwt.sign({ id: staff.pk_staff_id, hotel: staff.fk_hotel_id }, process.env.JWT_SECRET, {
-        expiresIn: process.env.JWT_EXPIRES_IN || "1d",
+const issueTokens = (staff, sessionEnd = Date.now() + SESSION_TTL_MS) => {
+    const remainingSec = Math.floor((sessionEnd - Date.now()) / 1000);
+    const accessSec = Math.max(1, Math.min(ACCESS_TTL_SEC, remainingSec));
+    const refreshSec = Math.max(1, remainingSec);
+    const token = jwt.sign({ id: staff.pk_staff_id, hotel: staff.fk_hotel_id, kind: "access" }, process.env.JWT_SECRET, {
+        expiresIn: accessSec,
     });
+    const refresh_token = jwt.sign({ id: staff.pk_staff_id, hotel: staff.fk_hotel_id, kind: "refresh", sessionEnd }, refreshSecret(), {
+        expiresIn: refreshSec,
+    });
+    return { token, refresh_token };
+};
 
 /** Frontend ko jo chahiye: staff, role aur hotel ki chhoti info */
 const userDto = (staff, role, hotel) => ({
@@ -57,7 +69,7 @@ const Login = async (req, res) => {
             if (hotel.is_active === false) return ResponseService.forbidden(res, "Your hotel account is paused. Please contact support.");
         }
 
-        return ResponseService.success(res, "Login successfully", { user: userDto(staff, staff.role, hotel), token: signToken(staff) });
+        return ResponseService.success(res, "Login successfully", { user: userDto(staff, staff.role, hotel), ...issueTokens(staff) });
     } catch (error) {
         return ResponseService.error(res, error.message);
     }
@@ -131,7 +143,10 @@ const RegisterHotel = async (req, res) => {
         const ownerRole = await roleModel.findOne({ where: { name: "owner", is_deleted: false } });
         if (!ownerRole) return fail(ResponseService.error, "Roles are not set up. Run: npm run seed");
 
-        const freePlan = await planModel.findOne({ where: { plan_code: "free" } });
+        const [freePlan, cfg] = await Promise.all([
+            planModel.findOne({ where: { plan_code: "free" } }),
+            getPlatformConfig(),
+        ]);
         const base = slugify(hotel_name);
         let slug = base;
         for (let n = 2; await hotelModel.findOne({ where: { hotel_slug: slug } }); n++) slug = `${base}-${n}`;
@@ -152,6 +167,7 @@ const RegisterHotel = async (req, res) => {
                 cover_image: cover?.filename ?? null,
                 latitude: la,
                 longitude: lo,
+                google_rating: cfg.default_hotel_rating ?? 4.5,
                 fk_plan_id: freePlan?.pk_plan_id ?? null,
             }, { transaction: t });
 
@@ -172,11 +188,48 @@ const RegisterHotel = async (req, res) => {
 
         return ResponseService.created(res, "Hotel registered successfully", {
             user: userDto(staff, ownerRole, hotel),
-            token: signToken(staff),
+            ...issueTokens(staff),
         });
     } catch (error) {
         return fail(ResponseService.error, error.message);
     }
 };
 
-export { Login, Me, UpdateProfile, ChangePassword, RegisterHotel };
+const Refresh = async (req, res) => {
+    try {
+        const raw = String(req.body?.refresh_token ?? "").trim();
+        if (!raw) return ResponseService.unauthorized(res, "Refresh token is required");
+
+        let decoded;
+        try {
+            decoded = jwt.verify(raw, refreshSecret());
+        } catch {
+            return ResponseService.unauthorized(res, "Session expired - Please login again");
+        }
+        if (decoded?.kind !== "refresh" || !decoded?.sessionEnd || Number(decoded.sessionEnd) <= Date.now()) {
+            return ResponseService.unauthorized(res, "Session expired - Please login again");
+        }
+
+        const staff = await staffModel.findOne({
+            where: { pk_staff_id: decoded.id, is_deleted: false },
+            include: [{ model: roleModel, as: "role", attributes: ["id", "name"] }],
+        });
+        if (!staff || !staff.status) return ResponseService.unauthorized(res, "Account is inactive");
+
+        const roleName = String(staff.role?.name ?? "").toLowerCase();
+        let hotel = null;
+        if (roleName !== "super_admin") {
+            hotel = await hotelModel.findOne({ where: { pk_hotel_id: staff.fk_hotel_id, is_deleted: false } });
+            if (!hotel || hotel.is_active === false) return ResponseService.forbidden(res, "Hotel account is inactive or paused");
+        }
+
+        return ResponseService.success(res, "Token refreshed", {
+            user: userDto(staff, staff.role, hotel),
+            ...issueTokens(staff, Number(decoded.sessionEnd)),
+        });
+    } catch (error) {
+        return ResponseService.error(res, error.message);
+    }
+};
+
+export { Login, Me, UpdateProfile, ChangePassword, RegisterHotel, Refresh };

@@ -149,6 +149,10 @@ const updateMine = async (req, res) => {
             }
         }
         if (b.currency_symbol !== undefined) changes.currency_symbol = optionalText(b.currency_symbol)?.slice(0, 8) || "₹";
+        if (b.google_rating !== undefined && Number(hotel.google_reviews_count || 0) === 0) {
+            const gr = Number(b.google_rating);
+            if (Number.isFinite(gr) && gr >= 1 && gr <= 5) changes.google_rating = Math.round(gr * 10) / 10;
+        }
         if (b.default_lang !== undefined && ["en", "hi"].includes(String(b.default_lang))) changes.default_lang = String(b.default_lang);
 
         // Dynamic toggles

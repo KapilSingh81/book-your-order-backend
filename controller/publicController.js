@@ -14,6 +14,7 @@ import { snapshot, orderDto } from "../utils/serialize.js";
 import { payBill, guestLabel } from "../services/billing.js";
 import { notifyNewOrder, notifyAlert } from "../services/push.js";
 import { emitHotelUpdate, subscribeTable } from "../services/events.js";
+import { getPlatformConfig } from "../model/platformConfigModel.js";
 
 const UPLOAD_DIR = "uploads";
 const MAX_LINES = 40;
@@ -669,8 +670,16 @@ const createPublicSupport = async (req, res) => {
     }
 };
 
+const platformConfig = async (req, res) => {
+    try {
+        return ResponseService.success(res, "Platform config retrieved", await getPlatformConfig());
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
 export {
-    hotelsList, menu, tableState, placeOrder,
+    platformConfig, hotelsList, menu, tableState, placeOrder,
     updateGuestOrder, cancelGuestOrder, updateGuestProfile,
     raiseAlert, customerPay, raiseComplaint, myComplaints, createPublicSupport,
     rateDishes, streamEvents,

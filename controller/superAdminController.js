@@ -3,7 +3,9 @@ import ResponseService from "../utils/httpService.js";
 import {
     hotelModel, planModel, subscriptionModel, billModel, orderModel,
     complaintModel, supportTicketModel, staffModel, tableModel, dishModel,
+    platformConfigModel,
 } from "../model/index.js";
+import { getPlatformConfig, platformConfigDto } from "../model/platformConfigModel.js";
 import { toId, toBool, toInt, isBlank, slugify } from "../utils/hotelScope.js";
 
 const DAY_MS = 86400000;
@@ -390,8 +392,80 @@ const updateSupport = async (req, res) => {
     }
 };
 
+const updateHotelRating = async (req, res) => {
+    try {
+        const id = toId(req.params.id);
+        if (!id) return ResponseService.badRequest(res, "Valid hotel id is required");
+        const hotel = await hotelModel.findOne({ where: { pk_hotel_id: id, is_deleted: false } });
+        if (!hotel) return ResponseService.notFound(res, "Hotel not found");
+
+        const rating = Number(req.body.google_rating);
+        if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+            return ResponseService.badRequest(res, "Rating must be between 1 and 5");
+        }
+        const changes = { google_rating: Math.round(rating * 10) / 10 };
+        if (req.body.google_reviews_count !== undefined) {
+            changes.google_reviews_count = Math.max(0, toInt(req.body.google_reviews_count, hotel.google_reviews_count));
+        }
+        await hotel.update(changes);
+        return ResponseService.success(res, "Hotel rating updated", hotel);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const getPlatformSettings = async (req, res) => {
+    try {
+        return ResponseService.success(res, "Platform config retrieved", await getPlatformConfig());
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const updatePlatformSettings = async (req, res) => {
+    try {
+        await getPlatformConfig();
+        const row = await platformConfigModel.findOne({ where: { config_key: "global" } });
+        const b = req.body;
+        const changes = {};
+
+        if (!isBlank(b.platform_name)) changes.platform_name = String(b.platform_name).trim().slice(0, 80);
+        if (!isBlank(b.platform_tagline)) changes.platform_tagline = String(b.platform_tagline).trim().slice(0, 160);
+        if (!isBlank(b.platform_currency_code)) changes.platform_currency_code = String(b.platform_currency_code).trim().toUpperCase().slice(0, 8);
+        if (!isBlank(b.platform_currency_symbol)) changes.platform_currency_symbol = String(b.platform_currency_symbol).trim().slice(0, 8);
+        if (b.default_hotel_rating !== undefined) {
+            const r = Number(b.default_hotel_rating);
+            if (Number.isFinite(r) && r >= 1 && r <= 5) changes.default_hotel_rating = Math.round(r * 10) / 10;
+        }
+        if (Array.isArray(b.currencies) && b.currencies.length) {
+            changes.currencies_json = JSON.stringify(b.currencies.slice(0, 30));
+        }
+        if (Array.isArray(b.tints) && b.tints.length) {
+            changes.tints_json = JSON.stringify(b.tints.slice(0, 30));
+        }
+        if (Array.isArray(b.illustrations) && b.illustrations.length) {
+            changes.illustrations_json = JSON.stringify(b.illustrations.slice(0, 60));
+        }
+        if (Array.isArray(b.portion_presets) && b.portion_presets.length) {
+            changes.portion_presets_json = JSON.stringify(b.portion_presets.slice(0, 20));
+        }
+        if (Array.isArray(b.guide_sections)) {
+            changes.guide_sections_json = JSON.stringify(b.guide_sections.slice(0, 20));
+        }
+        if (b.i18n_overrides && typeof b.i18n_overrides === "object" && !Array.isArray(b.i18n_overrides)) {
+            changes.i18n_overrides_json = JSON.stringify(b.i18n_overrides);
+        }
+
+        await row.update(changes);
+        return ResponseService.success(res, "Platform settings updated", platformConfigDto(row));
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
 export {
-    dashboard, listHotels, toggleHotelStatus, assignHotelPlan,
+    dashboard, listHotels, toggleHotelStatus, assignHotelPlan, updateHotelRating,
     listSubscriptions, approveSubscription,
     listPlans, savePlan, listComplaints, updateComplaint, listSupport, updateSupport,
+    getPlatformSettings, updatePlatformSettings,
 };
