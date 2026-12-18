@@ -1,9 +1,9 @@
 import express from "express";
 import {
-    platformConfig, hotelsList, menu, tableState, placeOrder,
+    platformConfig, publicPlans, hotelsList, menu, tableState, placeOrder,
     updateGuestOrder, cancelGuestOrder, updateGuestProfile,
     raiseAlert, customerPay, raiseComplaint, myComplaints, createPublicSupport,
-    rateDishes, streamEvents,
+    createDemoRequest, rateDishes, streamEvents,
 } from "../controller/publicController.js";
 import { rateLimit } from "../middleware/rateLimit.js";
 
@@ -11,8 +11,10 @@ const publicRouter = express.Router();
 const guestKey = (req) => String(req.body?.guest?.id || req.body?.client_id || req.body?.guest_id || req.params?.slug || "");
 
 publicRouter.get("/config", platformConfig);
+publicRouter.get("/plans", publicPlans);
 publicRouter.get("/hotels", hotelsList);
 publicRouter.post("/support", rateLimit({ max: 15 }), createPublicSupport);
+publicRouter.post("/demo-requests", rateLimit({ max: 10 }), createDemoRequest);
 
 publicRouter.get("/:slug/menu", menu);
 publicRouter.get("/:slug/events", streamEvents);

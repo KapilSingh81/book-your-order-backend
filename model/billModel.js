@@ -13,6 +13,10 @@ export const billModel = dbConnect.define("bill_master", {
     method_code: { type: DataTypes.STRING(30), allowNull: false },
     method_name: { type: DataTypes.STRING(60), allowNull: false },
     subtotal: { type: DataTypes.DECIMAL(12, 2), allowNull: false },
+    // Chhoot tax aur service charge se pehle ghatti hai
+    discount: { type: DataTypes.DECIMAL(12, 2), allowNull: false, defaultValue: 0 },
+    discount_reason: { type: DataTypes.STRING(120), allowNull: true },
+    fk_coupon_id: { type: DataTypes.INTEGER, allowNull: true },
     service_charge_rate: { type: DataTypes.DECIMAL(5, 4), allowNull: false, defaultValue: 0 },
     service_charge: { type: DataTypes.DECIMAL(12, 2), allowNull: false, defaultValue: 0 },
     tax_label: { type: DataTypes.STRING(20), allowNull: false, defaultValue: "GST" },
@@ -21,6 +25,12 @@ export const billModel = dbConnect.define("bill_master", {
     total: { type: DataTypes.DECIMAL(12, 2), allowNull: false },
     paid_at: { type: DataTypes.DATE, allowNull: false, defaultValue: DataTypes.NOW },
     fk_staff_id: { type: DataTypes.INTEGER, allowNull: true },
+    // bill_refund ka jod
+    refunded_amount: { type: DataTypes.DECIMAL(12, 2), allowNull: false, defaultValue: 0 },
+    // Galat bill radd: bikri me nahi ginta, par number record me rehta hai
+    is_void: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+    void_reason: { type: DataTypes.STRING(120), allowNull: true },
+    correction_note: { type: DataTypes.STRING(250), allowNull: true },
 }, {
     tableName: "bill_master",
     freezeTableName: true,

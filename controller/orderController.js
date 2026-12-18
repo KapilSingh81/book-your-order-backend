@@ -1,9 +1,15 @@
+import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import ResponseService from "../utils/httpService.js";
-import { orderModel, tableModel, orderItemModel, guestModel, billModel, staffModel, roleModel, hotelModel } from "../model/index.js";
+import { orderModel, tableModel, billModel, staffModel, roleModel, hotelModel } from "../model/index.js";
 import { hotelStagesOf } from "./hotelController.js";
-import { hotelIdOf, toId } from "../utils/hotelScope.js";
+import { hotelIdOf, toId, toInt, isBlank } from "../utils/hotelScope.js";
 import { snapshot, orderDto } from "../utils/serialize.js";
+import {
+    changeOrder, cleanGuest, cleanNote, cleanRequestId, createOrder, findOrderFull, validateItems,
+} from "../services/ordering.js";
+import { guestLabel } from "../services/billing.js";
+import { notifyNewOrder } from "../services/push.js";
 import { emitHotelUpdate, subscribeStaff } from "../services/events.js";
 
 /**
@@ -37,17 +43,14 @@ const setStatus = async (req, res) => {
             return ResponseService.badRequest(res, `status must be one of: ${keys.join(", ")}`);
         }
 
-        const order = await orderModel.findOne({
-            where: { pk_order_id: id, fk_hotel_id: hotelId },
-            include: [{ model: orderItemModel, as: "items" }, { model: guestModel, as: "guest" }],
-        });
-        if (!order) return ResponseService.notFound(res, "Order not found");
-
-        const from = keys.indexOf(order.status);
         const to = keys.indexOf(next);
-        if (from !== -1 && to < from) return ResponseService.badRequest(res, `This order is already ${order.status}`);
-        if (from === -1 || to > from) await order.update({ status: next, status_at: new Date() });
+        const changed = await changeOrder({ pk_order_id: id, fk_hotel_id: hotelId }, (o) => {
+            if (o.is_void) return "This order was cancelled. Please do not prepare it";
+            return keys.indexOf(o.status) > to ? `This order is already ${o.status}` : null;
+        }, (o, t) => (o.status === next ? null : o.update({ status: next, status_at: new Date() }, { transaction: t })));
+        if (changed.error) return changed.error === "Order not found" ? ResponseService.notFound(res, changed.error) : ResponseService.badRequest(res, changed.error);
 
+        const order = await findOrderFull({ pk_order_id: id });
         const table = await tableModel.findOne({ where: { pk_table_id: order.fk_table_id } });
         const bill = order.fk_bill_id ? await billModel.findOne({ where: { pk_bill_id: order.fk_bill_id } }) : null;
         emitHotelUpdate(hotelId, table?.table_number ?? null, "order_status");
@@ -71,16 +74,52 @@ const voidOrder = async (req, res) => {
         if (order.is_void) return ResponseService.success(res, "Order was already removed");
 
         const stages = await hotelStagesOf(hotelId);
-        const curStage = stages.find((s) => s.stage_key === order.status);
-        const canVoid = curStage ? (curStage.is_initial || curStage.customer_editable) : order.status === "placed";
-        if (!canVoid) return ResponseService.badRequest(res, "The kitchen has already started this order");
-        if (order.fk_bill_id) return ResponseService.badRequest(res, "This order is already billed");
         const reason = String(req.body?.reason ?? "").trim().slice(0, 120) || "Cancelled by the hotel";
-        await order.update({ is_void: true, void_reason: reason });
+        const changed = await changeOrder({ pk_order_id: id }, (o) => {
+            const st = stages.find((x) => x.stage_key === o.status);
+            if (!(st ? st.is_initial || st.customer_editable : o.status === "placed")) return "The kitchen has already started this order";
+            return o.fk_bill_id ? "This order is already billed" : null;
+        }, (o, t) => o.update({ is_void: true, void_reason: reason }, { transaction: t }));
+        if (changed.error) return ResponseService.badRequest(res, changed.error);
         const table = await tableModel.findOne({ where: { pk_table_id: order.fk_table_id } });
         emitHotelUpdate(hotelId, table?.table_number ?? null, "order_voided");
         return ResponseService.success(res, "Order removed");
     } catch (error) {
+        return ResponseService.error(res, error.message);
+    }
+};
+
+/** Guest ke paas phone na ho: counter uski taraf se order le. guest_id do to usi guest me judta hai, na do to naya guest */
+const placeByStaff = async (req, res) => {
+    const requestId = cleanRequestId(req.body.request_id);
+    const hotelId = hotelIdOf(req);
+    // Network toot kar dobara aaye to wahi order lautao
+    const already = async () => {
+        const again = requestId && (await findOrderFull({ fk_hotel_id: hotelId, client_request_id: requestId }));
+        if (!again) return null;
+        const t = await tableModel.findOne({ where: { pk_table_id: again.fk_table_id } });
+        return ResponseService.success(res, "Order already received", orderDto(again, t?.table_number ?? 0));
+    };
+    try {
+        const number = toInt(req.body.table, null);
+        const table = number && (await tableModel.findOne({ where: { fk_hotel_id: hotelId, table_number: number, is_deleted: false, status: true } }));
+        if (!table) return ResponseService.badRequest(res, "Choose a table");
+        if (await already()) return undefined;
+
+        const guestId = isBlank(req.body.guest_id) ? `staff-${crypto.randomUUID()}` : req.body.guest_id;
+        const guest = cleanGuest({ id: guestId, name: req.body.guest_name, seat: req.body.seat });
+        if (!guest) return ResponseService.badRequest(res, "Choose a valid guest");
+
+        const validated = await validateItems(hotelId, req.body.items);
+        if (validated.error) return validated.error[0](res, validated.error[1]);
+        const order = await createOrder({
+            hotelId, table, guest, lines: validated.lines, note: cleanNote(req.body.note), requestId, staffId: req.user.pk_staff_id,
+        });
+        void notifyNewOrder(hotelId, order, table.table_number, guestLabel(order.guest), "na");
+        emitHotelUpdate(hotelId, table.table_number, "order_placed");
+        return ResponseService.created(res, "Order placed", orderDto(order, table.table_number));
+    } catch (error) {
+        if (error.name === "SequelizeUniqueConstraintError" && (await already())) return undefined;
         return ResponseService.error(res, error.message);
     }
 };
@@ -116,4 +155,4 @@ const streamEvents = async (req, res) => {
     }
 };
 
-export { live, setStatus, voidOrder, streamEvents };
+export { live, setStatus, voidOrder, placeByStaff, streamEvents };

@@ -4,6 +4,7 @@ import {
     listStages, createStage, updateStage, reorderStages, deleteStage,
     dashboard, getPlans, requestPlanUpgrade,
 } from "../controller/hotelController.js";
+import { dayReport } from "../controller/reportController.js";
 import { upload } from "../middleware/upload.js";
 import Auth, { allow } from "../middleware/auth.js";
 
@@ -28,6 +29,7 @@ hotelRouter.delete("/stages/:id", Auth, allow("owner"), deleteStage);
 
 // Owner analytics & subscription plan
 hotelRouter.get("/dashboard", Auth, allow("owner"), dashboard);
+hotelRouter.get("/reports/day", Auth, allow("owner"), dayReport);
 hotelRouter.get("/plans", Auth, allow("owner"), getPlans);
 hotelRouter.post("/plans/upgrade", Auth, allow("owner"), requestPlanUpgrade);
 

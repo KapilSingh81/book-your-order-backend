@@ -17,6 +17,10 @@ import { complaintModel } from "./complaintModel.js";
 import { supportTicketModel } from "./supportTicketModel.js";
 import { dishRatingModel } from "./dishRatingModel.js";
 import { platformConfigModel } from "./platformConfigModel.js";
+import { demoRequestModel } from "./demoRequestModel.js";
+import { couponModel } from "./couponModel.js";
+import { refundModel } from "./refundModel.js";
+import { passwordResetModel } from "./passwordResetModel.js";
 
 // constraints: false -> purane data ke saath sync({ alter }) me FK error nahi aata, check controllers me hota hai
 const fk = (name, extra = {}) => ({ foreignKey: name, constraints: false, ...extra });
@@ -52,6 +56,8 @@ orderItemModel.belongsTo(orderModel, fk("fk_order_id", { as: "order" }));
 
 billModel.belongsTo(tableModel, fk("fk_table_id", { as: "table" }));
 billModel.hasMany(orderModel, fk("fk_bill_id", { as: "orders" }));
+billModel.hasMany(refundModel, fk("fk_bill_id", { as: "refunds" }));
+refundModel.belongsTo(billModel, fk("fk_bill_id", { as: "bill" }));
 alertModel.belongsTo(tableModel, fk("fk_table_id", { as: "table" }));
 
 dishModel.hasMany(dishRatingModel, fk("fk_dish_id", { as: "ratings" }));
@@ -62,5 +68,6 @@ export {
     tableModel, tableSessionModel, guestModel, orderModel, orderItemModel,
     billModel, alertModel, paymentMethodModel, pushSubscriptionModel,
     orderStageModel, planModel, subscriptionModel, complaintModel, supportTicketModel,
-    dishRatingModel, platformConfigModel,
+    dishRatingModel, platformConfigModel, demoRequestModel,
+    couponModel, refundModel, passwordResetModel,
 };

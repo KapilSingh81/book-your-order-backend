@@ -3,7 +3,8 @@ import { dbConnect } from "../config/db.config.js";
 
 export const platformConfigModel = dbConnect.define("platform_config", {
     pk_config_id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
-    config_key: { type: DataTypes.STRING(40), allowNull: false, unique: true, defaultValue: "global" },
+    // unique neeche indexes me hai: unique + defaultValue saath me ho to sync({ alter }) galat SQL banata hai aur server start nahi hota
+    config_key: { type: DataTypes.STRING(40), allowNull: false, defaultValue: "global" },
     platform_name: { type: DataTypes.STRING(80), allowNull: false, defaultValue: "Book Your Order" },
     platform_tagline: { type: DataTypes.STRING(160), allowNull: false, defaultValue: "Scan. Order. Split Bills. Track Live." },
     platform_currency_code: { type: DataTypes.STRING(8), allowNull: false, defaultValue: "INR" },
@@ -19,6 +20,7 @@ export const platformConfigModel = dbConnect.define("platform_config", {
     tableName: "platform_config",
     freezeTableName: true,
     timestamps: true,
+    indexes: [{ unique: true, fields: ["config_key"] }],
 });
 
 export const DEFAULT_CURRENCIES = [

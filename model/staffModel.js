@@ -29,6 +29,16 @@ export const staffModel = dbConnect.define("staff_master", {
         type: DataTypes.STRING,    
         allowNull: false,
     },
+    // Saathi staff ek tap me call kar sake. Guests ko kabhi nahi dikhta
+    phone: {
+        type: DataTypes.STRING(20),
+        allowNull: true,
+    },
+    // Isse pehle ke login token band (password reset ke baad)
+    password_changed_at: {
+        type: DataTypes.DATE,
+        allowNull: true,
+    },
     status: {
         type: DataTypes.BOOLEAN,
         allowNull: false,

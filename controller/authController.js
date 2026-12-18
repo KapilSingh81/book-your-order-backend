@@ -10,6 +10,8 @@ import { staffModel, roleModel, hotelModel, paymentMethodModel, planModel } from
 import { DEFAULT_PAYMENT_METHODS } from "../model/paymentMethodModel.js";
 import { seedDefaultStages } from "../model/orderStageModel.js";
 import { getPlatformConfig } from "../model/platformConfigModel.js";
+import { consumeResetToken, createResetToken, tokenIsStale } from "../services/passwordReset.js";
+import { mailReady, sendResetMail, siteUrl } from "../services/mailer.js";
 import { isBlank, slugify } from "../utils/hotelScope.js";
 
 const SALT_ROUNDS = 10;
@@ -120,6 +122,47 @@ const ChangePassword = async (req, res) => {
     }
 };
 
+const RESET_MINUTES = 30;
+
+/**
+ * Password bhool gaye. Account ho ya na ho, jawab hamesha ek jaisa (koi ye na jaan sake ki kaunsi email registered hai).
+ * Email ki setting (.env SMTP_*) na ho to saaf bata do, warna user intezaar karta rahega.
+ */
+const ForgotPassword = async (req, res) => {
+    try {
+        const email = String(req.body.email ?? "").trim();
+        if (!validator.isEmail(email)) return ResponseService.badRequest(res, "Please enter a valid email");
+        if (!mailReady()) {
+            return ResponseService.success(res, "Password emails are not set up yet", { emailed: false });
+        }
+        // Jawab email bhejne ka intezaar nahi karta: warna samay dekh kar pata chal jata ki account hai
+        void (async () => {
+            const staff = await staffModel.findOne({ where: { is_deleted: false, status: true, [Op.and]: [sameEmail(email)] } });
+            if (!staff) return;
+            const token = await createResetToken(staff.pk_staff_id, { minutes: RESET_MINUTES });
+            await sendResetMail(staff.email, `${siteUrl()}/staff/reset-password#${token}`, RESET_MINUTES);
+        })().catch((e) => console.log("reset mail failed:", e.message));
+        return ResponseService.success(res, "If this email has an account, a reset link is on its way", { emailed: true });
+    } catch (error) {
+        return ResponseService.error(res, error.message);
+    }
+};
+
+const ResetPassword = async (req, res) => {
+    try {
+        const { token, new_password } = req.body;
+        if (isBlank(token)) return ResponseService.badRequest(res, "This link is not valid. Ask for a new one");
+        if (isBlank(new_password) || String(new_password).length < MIN_PASSWORD) {
+            return ResponseService.badRequest(res, `New password must be at least ${MIN_PASSWORD} characters`);
+        }
+        const staff = await consumeResetToken(token, new_password);
+        if (!staff) return ResponseService.badRequest(res, "This link has expired or was already used. Ask for a new one");
+        return ResponseService.success(res, "Password changed. Sign in with your new password");
+    } catch (error) {
+        return ResponseService.error(res, error.message);
+    }
+};
+
 /** Naya hotel + uska owner login ek saath (SaaS signup) */
 const RegisterHotel = async (req, res) => {
     const logo = req.files?.logo?.[0] ?? null;
@@ -215,6 +258,7 @@ const Refresh = async (req, res) => {
             include: [{ model: roleModel, as: "role", attributes: ["id", "name"] }],
         });
         if (!staff || !staff.status) return ResponseService.unauthorized(res, "Account is inactive");
+        if (tokenIsStale(decoded, staff)) return ResponseService.unauthorized(res, "Session expired - Please login again");
 
         const roleName = String(staff.role?.name ?? "").toLowerCase();
         let hotel = null;
@@ -232,4 +276,4 @@ const Refresh = async (req, res) => {
     }
 };
 
-export { Login, Me, UpdateProfile, ChangePassword, RegisterHotel, Refresh };
+export { ForgotPassword, ResetPassword, Login, Me, UpdateProfile, ChangePassword, RegisterHotel, Refresh };

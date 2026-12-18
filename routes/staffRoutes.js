@@ -1,10 +1,12 @@
 import express from "express";
-import { create, list, getById, update, remove } from "../controller/staffController.js";
+import { create, list, contacts, getById, update, remove } from "../controller/staffController.js";
 import Auth, { allow } from "../middleware/auth.js";
 
 const staffRouter = express.Router();
-// Staff sirf owner manage karta hai
-staffRouter.use(Auth, allow("owner"));
+staffRouter.use(Auth);
+staffRouter.get("/contacts", allow("counter", "kitchen"), contacts);
+// Baaki sab: staff sirf owner manage karta hai
+staffRouter.use(allow("owner"));
 
 /**
  * @swagger

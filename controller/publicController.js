@@ -5,20 +5,21 @@ import ResponseService from "../utils/httpService.js";
 import {
     hotelModel, categoryModel, dishModel, dishPortionModel, tableModel, tableSessionModel,
     guestModel, orderModel, orderItemModel, paymentMethodModel, alertModel,
-    complaintModel, supportTicketModel, dishRatingModel,
+    complaintModel, supportTicketModel, dishRatingModel, planModel, demoRequestModel,
 } from "../model/index.js";
 import { toInt, isBlank } from "../utils/hotelScope.js";
 import { hotelDto, hotelStagesOf, stageDto } from "./hotelController.js";
 import { methodDto } from "./paymentMethodController.js";
 import { snapshot, orderDto } from "../utils/serialize.js";
+import {
+    cleanGuest, cleanNote, cleanRequestId, validateItems, openSession, createOrder, findOrderFull, changeOrder, replaceItems,
+} from "../services/ordering.js";
 import { payBill, guestLabel } from "../services/billing.js";
 import { notifyNewOrder, notifyAlert } from "../services/push.js";
 import { emitHotelUpdate, subscribeTable } from "../services/events.js";
 import { getPlatformConfig } from "../model/platformConfigModel.js";
 
 const UPLOAD_DIR = "uploads";
-const MAX_LINES = 40;
-const MAX_QTY = 30;
 
 const envRequireQr = () => String(process.env.REQUIRE_QR_TOKEN ?? "true").toLowerCase() !== "false";
 const envCustomerPay = () => String(process.env.ALLOW_CUSTOMER_PAY ?? "false").toLowerCase() === "true";
@@ -193,63 +194,6 @@ const tableState = async (req, res) => {
     }
 };
 
-const cleanGuest = (g) => {
-    const id = String(g?.id ?? "").trim();
-    if (!/^[A-Za-z0-9_-]{6,64}$/.test(id)) return null;
-    const seat = toInt(g?.seat, null);
-    return { id, name: String(g?.name ?? "").trim().slice(0, 60), seat: seat && seat > 0 && seat <= 50 ? seat : null };
-};
-
-export const openSession = async (hotelId, tableId, t) => {
-    await tableModel.findOne({ where: { pk_table_id: tableId }, transaction: t, lock: t.LOCK.UPDATE });
-    const open = await tableSessionModel.findOne({ where: { fk_table_id: tableId, closed_at: null }, transaction: t });
-    return open ?? tableSessionModel.create({ fk_hotel_id: hotelId, fk_table_id: tableId }, { transaction: t });
-};
-
-const validateItems = async (hotelId, raw) => {
-    if (!Array.isArray(raw) || !raw.length) return { error: [ResponseService.badRequest, "Your cart is empty"] };
-    if (raw.length > MAX_LINES) return { error: [ResponseService.badRequest, `You can order at most ${MAX_LINES} different items at once`] };
-
-    const wanted = new Map();
-    for (const r of raw) {
-        const dishId = toInt(r?.dish_id, null);
-        const portionId = toInt(r?.portion_id, null);
-        const qty = toInt(r?.qty, null);
-        if (!dishId || !portionId || !qty || qty < 1 || qty > MAX_QTY) {
-            return { error: [ResponseService.badRequest, `Every item needs a dish, a size and a quantity from 1 to ${MAX_QTY}`] };
-        }
-        const key = `${dishId}|${portionId}`;
-        const prev = wanted.get(key);
-        wanted.set(key, { dishId, portionId, qty: Math.min(MAX_QTY, (prev?.qty ?? 0) + qty) });
-    }
-
-    const dishes = await dishModel.findAll({
-        where: { pk_dish_id: [...new Set([...wanted.values()].map((w) => w.dishId))], fk_hotel_id: hotelId, is_deleted: false, status: true },
-    });
-    const dishById = new Map(dishes.map((d) => [d.pk_dish_id, d]));
-    const portions = await dishPortionModel.findAll({
-        where: { pk_portion_id: [...new Set([...wanted.values()].map((w) => w.portionId))], is_deleted: false, status: true },
-    });
-    const portionById = new Map(portions.map((p) => [p.pk_portion_id, p]));
-
-    const unavailable = [];
-    const lines = [];
-    for (const w of wanted.values()) {
-        const dish = dishById.get(w.dishId);
-        const portion = portionById.get(w.portionId);
-        if (!dish || !portion || portion.fk_dish_id !== dish.pk_dish_id) {
-            return { error: [ResponseService.badRequest, "Some items in your cart are no longer on the menu. Please refresh the menu"] };
-        }
-        if (!dish.is_available) unavailable.push(dish.dish_name);
-        else lines.push({ dish, portion, qty: w.qty });
-    }
-    if (unavailable.length) {
-        const names = [...new Set(unavailable)].join(", ");
-        return { error: [ResponseService.conflict, `${names} ${unavailable.length > 1 ? "are" : "is"} currently unavailable. Please remove ${unavailable.length > 1 ? "them" : "it"} from your cart`] };
-    }
-    return { lines };
-};
-
 const placeOrder = async (req, res) => {
     try {
         const { hotel, table, error } = await resolveTable(req.params.slug, req.body.table, req.body.k);
@@ -258,12 +202,9 @@ const placeOrder = async (req, res) => {
         const guest = cleanGuest(req.body.guest);
         if (!guest) return ResponseService.badRequest(res, "Guest id is missing. Please reload the page");
 
-        const requestId = /^[A-Za-z0-9_-]{8,64}$/.test(String(req.body.request_id ?? "")) ? String(req.body.request_id) : null;
-        const findOrder = (where) => orderModel.findOne({
-            where, include: [{ model: orderItemModel, as: "items" }, { model: guestModel, as: "guest" }],
-        });
+        const requestId = cleanRequestId(req.body.request_id);
         if (requestId) {
-            const again = await findOrder({ fk_hotel_id: hotel.pk_hotel_id, client_request_id: requestId });
+            const again = await findOrderFull({ fk_hotel_id: hotel.pk_hotel_id, client_request_id: requestId });
             if (again) return ResponseService.success(res, "Order already received", orderDto(again, table.table_number));
         }
 
@@ -273,44 +214,10 @@ const placeOrder = async (req, res) => {
         const hotelId = hotel.pk_hotel_id;
         const validated = await validateItems(hotelId, req.body.items);
         if (validated.error) return validated.error[0](res, validated.error[1]);
-        const { lines } = validated;
 
-        const stages = await hotelStagesOf(hotelId, false);
-        const initialStage = stages.find((s) => s.is_initial)?.stage_key ?? stages[0]?.stage_key ?? "placed";
-        const note = isBlank(req.body.note) ? null : String(req.body.note).trim().slice(0, 200);
-
-        const orderId = await dbConnect.transaction(async (t) => {
-            const session = await openSession(hotelId, table.pk_table_id, t);
-
-            let g = await guestModel.findOne({ where: { fk_session_id: session.pk_session_id, client_id: guest.id }, transaction: t });
-            if (g) await g.update({ guest_name: guest.name || g.guest_name, seat: guest.seat ?? g.seat }, { transaction: t });
-            else g = await guestModel.create({ fk_session_id: session.pk_session_id, client_id: guest.id, guest_name: guest.name, seat: guest.seat }, { transaction: t });
-
-            const round = (await orderModel.count({ where: { fk_session_id: session.pk_session_id, fk_guest_id: g.pk_guest_id }, transaction: t })) + 1;
-            const h = await hotelModel.findOne({ where: { pk_hotel_id: hotelId }, transaction: t, lock: t.LOCK.UPDATE });
-            const orderNo = h.order_seq + 1;
-            await h.update({ order_seq: orderNo }, { transaction: t });
-
-            const order = await orderModel.create({
-                order_no: orderNo, fk_hotel_id: hotelId, fk_table_id: table.pk_table_id, fk_session_id: session.pk_session_id,
-                fk_guest_id: g.pk_guest_id, round, note, status: initialStage, status_at: new Date(), via_qr: !!req.body.k,
-                client_request_id: requestId, geo_state: geo.state, geo_distance_m: geo.distance,
-            }, { transaction: t });
-
-            await orderItemModel.bulkCreate(lines.map((l) => ({
-                fk_order_id: order.pk_order_id,
-                fk_dish_id: l.dish.pk_dish_id,
-                fk_portion_id: l.portion.pk_portion_id,
-                dish_name: l.dish.dish_name,
-                portion_label: l.portion.portion_label,
-                price: l.portion.price,
-                qty: l.qty,
-                is_veg: l.dish.is_veg,
-            })), { transaction: t });
-            return order.pk_order_id;
+        const order = await createOrder({
+            hotelId, table, guest, lines: validated.lines, note: cleanNote(req.body.note), requestId, viaQr: !!req.body.k, geo,
         });
-
-        const order = await findOrder({ pk_order_id: orderId });
         const gName = guestLabel(order.guest);
         void notifyNewOrder(hotelId, order, table.table_number, gName, geo.state);
         emitHotelUpdate(hotelId, table.table_number, "order_placed");
@@ -349,37 +256,27 @@ const updateGuestOrder = async (req, res) => {
             include: [{ model: guestModel, as: "guest" }],
         });
         if (!order || order.guest?.client_id !== guestId) return ResponseService.notFound(res, "Order not found");
-        if (order.is_void) return ResponseService.badRequest(res, "This order is already cancelled");
-        if (order.fk_bill_id) return ResponseService.badRequest(res, "This order is already billed");
-
         const stages = await hotelStagesOf(hotel.pk_hotel_id, false);
-        const curStage = stages.find((s) => s.stage_key === order.status);
-        const canEdit = curStage ? curStage.customer_editable : order.status === "placed";
-        if (!canEdit) return ResponseService.badRequest(res, "Kitchen has already started this order, so it cannot be edited now");
+        const canEdit = (o) => {
+            const st = stages.find((x) => x.stage_key === o.status);
+            return st ? st.customer_editable : o.status === "placed";
+        };
+        const blocked = (o) => o.is_void ? "This order is already cancelled"
+            : o.fk_bill_id ? "This order is already billed"
+            : canEdit(o) ? null : "Kitchen has already started this order, so it cannot be edited now";
+        if (blocked(order)) return ResponseService.badRequest(res, blocked(order));
 
         const validated = await validateItems(hotel.pk_hotel_id, req.body.items);
         if (validated.error) return validated.error[0](res, validated.error[1]);
-        const note = req.body.note !== undefined ? (isBlank(req.body.note) ? null : String(req.body.note).trim().slice(0, 200)) : order.note;
+        const note = req.body.note !== undefined ? cleanNote(req.body.note) : order.note;
 
-        await dbConnect.transaction(async (t) => {
-            await order.update({ note }, { transaction: t });
-            await orderItemModel.destroy({ where: { fk_order_id: order.pk_order_id }, transaction: t });
-            await orderItemModel.bulkCreate(validated.lines.map((l) => ({
-                fk_order_id: order.pk_order_id,
-                fk_dish_id: l.dish.pk_dish_id,
-                fk_portion_id: l.portion.pk_portion_id,
-                dish_name: l.dish.dish_name,
-                portion_label: l.portion.portion_label,
-                price: l.portion.price,
-                qty: l.qty,
-                is_veg: l.dish.is_veg,
-            })), { transaction: t });
+        const changed = await changeOrder({ pk_order_id: order.pk_order_id }, blocked, async (o, t) => {
+            await o.update({ note }, { transaction: t });
+            await replaceItems(o.pk_order_id, validated.lines, t);
         });
+        if (changed.error) return ResponseService.badRequest(res, changed.error);
 
-        const fresh = await orderModel.findOne({
-            where: { pk_order_id: order.pk_order_id },
-            include: [{ model: orderItemModel, as: "items" }, { model: guestModel, as: "guest" }],
-        });
+        const fresh = await findOrderFull({ pk_order_id: order.pk_order_id });
         emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "order_updated");
         return ResponseService.success(res, "Order updated", orderDto(fresh, table.table_number));
     } catch (e) {
@@ -406,15 +303,15 @@ const cancelGuestOrder = async (req, res) => {
         });
         if (!order || order.guest?.client_id !== guestId) return ResponseService.notFound(res, "Order not found");
         if (order.is_void) return ResponseService.success(res, "Order was already cancelled");
-        if (order.fk_bill_id) return ResponseService.badRequest(res, "This order is already billed");
 
         const stages = await hotelStagesOf(hotel.pk_hotel_id, false);
-        const curStage = stages.find((s) => s.stage_key === order.status);
-        const canCancel = curStage ? curStage.customer_editable : order.status === "placed";
-        if (!canCancel) return ResponseService.badRequest(res, "Kitchen has already started this order, so it cannot be cancelled now");
-
         const reason = String(req.body.reason ?? "").trim().slice(0, 120) || "Cancelled by guest";
-        await order.update({ is_void: true, void_reason: reason });
+        const changed = await changeOrder({ pk_order_id: order.pk_order_id }, (o) => {
+            if (o.fk_bill_id) return "This order is already billed";
+            const st = stages.find((x) => x.stage_key === o.status);
+            return (st ? st.customer_editable : o.status === "placed") ? null : "Kitchen has already started this order, so it cannot be cancelled now";
+        }, (o, t) => o.update({ is_void: true, void_reason: reason }, { transaction: t }));
+        if (changed.error) return ResponseService.badRequest(res, changed.error);
         emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "order_cancelled");
         return ResponseService.success(res, "Order cancelled");
     } catch (e) {
@@ -678,9 +575,105 @@ const platformConfig = async (req, res) => {
     }
 };
 
+const publicPlans = async (req, res) => {
+    try {
+        const rows = await planModel.findAll({
+            where: { is_active: true },
+            order: [["price", "ASC"], ["pk_plan_id", "ASC"]],
+            attributes: [
+                "pk_plan_id", "plan_code", "plan_name", "description", "duration_days",
+                "price", "currency_code", "currency_symbol", "max_staff", "max_tables",
+                "max_dishes", "whatsapp_enabled", "custom_theme_enabled",
+            ],
+        });
+        return ResponseService.success(res, "Plans retrieved", rows);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const isValidContact = (value) => {
+    const v = String(value ?? "").trim();
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v)) return true;
+    const digits = v.replace(/[\s\-()+]/g, "");
+    return /^\d{7,15}$/.test(digits);
+};
+
+const createDemoRequest = async (req, res) => {
+    try {
+        const {
+            business_name, contact_name, phone_or_email, city,
+            business_type, tables_count, message, source,
+            utm_source, utm_medium, utm_campaign, referral_code, consent,
+        } = req.body;
+
+        if (isBlank(business_name) || isBlank(contact_name) || isBlank(phone_or_email)) {
+            return ResponseService.badRequest(res, "Business name, contact name, and phone or email are required");
+        }
+        if (!isValidContact(phone_or_email)) {
+            return ResponseService.badRequest(res, "Enter a valid phone number or email address");
+        }
+        if (consent !== true && consent !== "true" && consent !== 1) {
+            return ResponseService.badRequest(res, "Please accept the contact consent to proceed");
+        }
+
+        const cleanBusiness = String(business_name).trim().slice(0, 120);
+        const cleanContact = String(contact_name).trim().slice(0, 80);
+        const cleanPhoneOrEmail = String(phone_or_email).trim().slice(0, 120);
+
+        // Prevent duplicate accidental submissions within 10 minutes
+        const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000);
+        const recent = await demoRequestModel.findOne({
+            where: {
+                phone_or_email: cleanPhoneOrEmail,
+                business_name: cleanBusiness,
+                createdAt: { [Op.gte]: tenMinAgo },
+            },
+            order: [["pk_demo_id", "DESC"]],
+        });
+        if (recent) {
+            return ResponseService.success(res, "Your demo request has already been received", {
+                submitted: true,
+                duplicate: true,
+                reference_no: recent.reference_no,
+            });
+        }
+
+        const referenceNo = `DEMO-${Date.now().toString().slice(-6)}`;
+        const allowedSources = new Set(["landing_demo", "contact_page", "roi_calculator", "pricing_enquiry"]);
+        const cleanSource = allowedSources.has(String(source)) ? String(source) : "landing_demo";
+        const parsedTables = toInt(tables_count, null);
+
+        await demoRequestModel.create({
+            reference_no: referenceNo,
+            business_name: cleanBusiness,
+            contact_name: cleanContact,
+            phone_or_email: cleanPhoneOrEmail,
+            city: isBlank(city) ? null : String(city).trim().slice(0, 80),
+            business_type: isBlank(business_type) ? null : String(business_type).trim().slice(0, 40),
+            tables_count: parsedTables && parsedTables > 0 && parsedTables <= 2000 ? parsedTables : null,
+            message: isBlank(message) ? null : String(message).trim().slice(0, 2000),
+            source: cleanSource,
+            utm_source: isBlank(utm_source) ? null : String(utm_source).trim().slice(0, 80),
+            utm_medium: isBlank(utm_medium) ? null : String(utm_medium).trim().slice(0, 80),
+            utm_campaign: isBlank(utm_campaign) ? null : String(utm_campaign).trim().slice(0, 80),
+            referral_code: isBlank(referral_code) ? null : String(referral_code).trim().slice(0, 60),
+            consent: true,
+            status: "new",
+        });
+
+        return ResponseService.created(res, "Demo request submitted successfully", {
+            submitted: true,
+            reference_no: referenceNo,
+        });
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
 export {
-    platformConfig, hotelsList, menu, tableState, placeOrder,
+    platformConfig, publicPlans, hotelsList, menu, tableState, placeOrder,
     updateGuestOrder, cancelGuestOrder, updateGuestProfile,
     raiseAlert, customerPay, raiseComplaint, myComplaints, createPublicSupport,
-    rateDishes, streamEvents,
+    createDemoRequest, rateDishes, streamEvents,
 };

@@ -1,5 +1,5 @@
 import express from "express";
-import { pay, history } from "../controller/billController.js";
+import { pay, quote, changeMethod, refund, cancel, history } from "../controller/billController.js";
 import Auth, { allow } from "../middleware/auth.js";
 
 const billRouter = express.Router();
@@ -50,5 +50,37 @@ billRouter.post("/pay", pay);
  *       200: { description: Bills retrieved }
  */
 billRouter.get("/history", history);
+
+/**
+ * @swagger
+ * /api/bill/quote:
+ *   post:
+ *     summary: Bill amount with a discount, without saving anything
+ *     tags: [Bill]
+ *     security:
+ *       - bearerAuth: []
+ * /api/bill/{id}/method:
+ *   patch:
+ *     summary: Correct the payment method (counter - today's bills, owner - any)
+ *     tags: [Bill]
+ *     security:
+ *       - bearerAuth: []
+ * /api/bill/{id}/refund:
+ *   post:
+ *     summary: Give money back on a paid bill (owner)
+ *     tags: [Bill]
+ *     security:
+ *       - bearerAuth: []
+ * /api/bill/{id}/cancel:
+ *   post:
+ *     summary: Cancel a wrong bill and reopen its orders (owner)
+ *     tags: [Bill]
+ *     security:
+ *       - bearerAuth: []
+ */
+billRouter.post("/quote", quote);
+billRouter.patch("/:id/method", changeMethod);
+billRouter.post("/:id/refund", allow("owner"), refund);
+billRouter.post("/:id/cancel", allow("owner"), cancel);
 
 export default billRouter;

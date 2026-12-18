@@ -1,6 +1,7 @@
 import jwt from "jsonwebtoken";
 import ResponseService from "../utils/httpService.js";
 import { staffModel, roleModel, hotelModel } from "../model/index.js";
+import { tokenIsStale } from "../services/passwordReset.js";
 
 /**
  * Login check. Header: Authorization: Bearer <token>
@@ -32,6 +33,7 @@ const Auth = async (req, res, next) => {
             include: [{ model: roleModel, as: "role", attributes: ["id", "name"] }],
         });
         if (!staff) return ResponseService.unauthorized(res, "User not found");
+        if (tokenIsStale(decoded, staff)) return ResponseService.unauthorized(res, "Your password was changed - Please login again");
         if (!staff.status) return ResponseService.unauthorized(res, "Your account is inactive, contact the owner");
 
         const role = String(staff.role?.name ?? "").toLowerCase();

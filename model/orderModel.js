@@ -28,6 +28,8 @@ export const orderModel = dbConnect.define("order_master", {
     // Counter ne order hata diya (galat / hotel ke bahar se / duplicate). Bill me nahi judta
     is_void: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
     void_reason: { type: DataTypes.STRING(120), allowNull: true },
+    // Staff ne guest ki taraf se order liya ho to uski id. Guest ne khud kiya ho to null
+    fk_staff_id: { type: DataTypes.INTEGER, allowNull: true },
     // Bill banne par bhar jata hai
     fk_bill_id: { type: DataTypes.INTEGER, allowNull: true },
 }, {

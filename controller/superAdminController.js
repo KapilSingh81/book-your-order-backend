@@ -3,9 +3,10 @@ import ResponseService from "../utils/httpService.js";
 import {
     hotelModel, planModel, subscriptionModel, billModel, orderModel,
     complaintModel, supportTicketModel, staffModel, tableModel, dishModel,
-    platformConfigModel,
+    platformConfigModel, demoRequestModel, roleModel,
 } from "../model/index.js";
 import { getPlatformConfig, platformConfigDto } from "../model/platformConfigModel.js";
+import { createResetToken } from "../services/passwordReset.js";
 import { toId, toBool, toInt, isBlank, slugify } from "../utils/hotelScope.js";
 
 const DAY_MS = 86400000;
@@ -32,16 +33,17 @@ const dashboard = async (req, res) => {
 
         const [
             totalHotels, activeHotels, totalOrders, bills, activeSubs, pendingSubs,
-            openComplaints, openTickets, allHotels, plans,
+            openComplaints, openTickets, openDemoRequests, allHotels, plans,
         ] = await Promise.all([
             hotelModel.count({ where: { is_deleted: false } }),
             hotelModel.count({ where: { is_deleted: false, is_active: true } }),
             orderModel.count({ where: { is_void: false } }),
-            billModel.findAll({ attributes: ["total"] }),
+            billModel.findAll({ where: { is_void: false }, attributes: ["total", "refunded_amount"] }),
             subscriptionModel.findAll({ where: { status: "active" } }),
             subscriptionModel.count({ where: { status: "pending" } }),
             complaintModel.count({ where: { status: { [Op.ne]: "resolved" } } }),
             supportTicketModel.count({ where: { status: { [Op.in]: ["open", "in_progress"] } } }),
+            demoRequestModel.count({ where: { status: { [Op.in]: ["new", "contacted", "demo_scheduled"] } } }),
             hotelModel.findAll({
                 where: { is_deleted: false },
                 include: [{ model: planModel, as: "plan", attributes: ["pk_plan_id", "plan_name", "plan_code", "price"] }],
@@ -77,7 +79,7 @@ const dashboard = async (req, res) => {
         }
         expiringHotels.sort((a, b) => new Date(a.plan_expires_at).getTime() - new Date(b.plan_expires_at).getTime());
 
-        const gmv = Math.round(bills.reduce((s, b) => s + Number(b.total), 0) * 100) / 100;
+        const gmv = Math.round(bills.reduce((s, b) => s + Number(b.total) - Number(b.refunded_amount), 0) * 100) / 100;
         const planRevenue = Math.round(activeSubs.reduce((s, x) => s + Number(x.amount_paid), 0) * 100) / 100;
 
         // Plan-wise hotel count breakdown
@@ -101,6 +103,7 @@ const dashboard = async (req, res) => {
                 planRevenue,
                 openComplaints,
                 openTickets,
+                openDemoRequests,
             },
             expiringHotels,
             planCounts,
@@ -136,7 +139,7 @@ const listHotels = async (req, res) => {
             staffModel.findAll({ where: { fk_hotel_id: ids, is_deleted: false }, attributes: ["fk_hotel_id"] }),
             tableModel.findAll({ where: { fk_hotel_id: ids, is_deleted: false }, attributes: ["fk_hotel_id"] }),
             dishModel.findAll({ where: { fk_hotel_id: ids, is_deleted: false }, attributes: ["fk_hotel_id"] }),
-            billModel.findAll({ where: { fk_hotel_id: ids }, attributes: ["fk_hotel_id", "total"] }),
+            billModel.findAll({ where: { fk_hotel_id: ids, is_void: false }, attributes: ["fk_hotel_id", "total", "refunded_amount"] }),
         ]) : [[], [], [], []];
 
         const countMap = (rows) => {
@@ -148,7 +151,7 @@ const listHotels = async (req, res) => {
         const billCountMap = new Map();
         for (const b of billRows) {
             billCountMap.set(b.fk_hotel_id, (billCountMap.get(b.fk_hotel_id) ?? 0) + 1);
-            revMap.set(b.fk_hotel_id, (revMap.get(b.fk_hotel_id) ?? 0) + Number(b.total));
+            revMap.set(b.fk_hotel_id, (revMap.get(b.fk_hotel_id) ?? 0) + Number(b.total) - Number(b.refunded_amount));
         }
         const sc = countMap(staffRows), tc = countMap(tableRows), dc = countMap(dishRows);
 
@@ -186,6 +189,24 @@ const toggleHotelStatus = async (req, res) => {
         const next = req.body.is_active === undefined ? !hotel.is_active : toBool(req.body.is_active, true);
         await hotel.update({ is_active: next });
         return ResponseService.success(res, next ? "Hotel activated" : "Hotel paused", hotel);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const RESET_HOURS = 24;
+
+/** Owner apne account me nahi ja pa raha: ek baar chalne wala link banao jo Super Admin use khud bhej de */
+const ownerResetLink = async (req, res) => {
+    try {
+        const owner = await staffModel.findOne({
+            where: { fk_hotel_id: toId(req.params.id) ?? 0, is_deleted: false, status: true },
+            include: [{ model: roleModel, as: "role", where: { name: "owner" } }],
+            order: [["pk_staff_id", "ASC"]],
+        });
+        if (!owner) return ResponseService.notFound(res, "This hotel has no active owner account");
+        const token = await createResetToken(owner.pk_staff_id, { minutes: RESET_HOURS * 60, createdBy: req.user.pk_staff_id });
+        return ResponseService.created(res, "Reset link created", { token, name: owner.staff_name, email: owner.email, hours: RESET_HOURS });
     } catch (e) {
         return ResponseService.error(res, e.message);
     }
@@ -463,9 +484,46 @@ const updatePlatformSettings = async (req, res) => {
     }
 };
 
+const listDemoRequests = async (req, res) => {
+    try {
+        const rows = await demoRequestModel.findAll({
+            order: [["pk_demo_id", "DESC"]],
+            limit: 200,
+        });
+        return ResponseService.success(res, "Demo requests retrieved", rows);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
+const updateDemoRequest = async (req, res) => {
+    try {
+        const id = toId(req.params.id);
+        if (!id) return ResponseService.badRequest(res, "Valid demo request id is required");
+        const row = await demoRequestModel.findOne({ where: { pk_demo_id: id } });
+        if (!row) return ResponseService.notFound(res, "Demo request not found");
+
+        const { status, admin_notes } = req.body;
+        const changes = {};
+        if (status !== undefined) {
+            if (!["new", "contacted", "demo_scheduled", "converted", "closed"].includes(status)) {
+                return ResponseService.badRequest(res, "Invalid status");
+            }
+            changes.status = status;
+        }
+        if (admin_notes !== undefined) {
+            changes.admin_notes = isBlank(admin_notes) ? null : String(admin_notes).trim().slice(0, 2000);
+        }
+        await row.update(changes);
+        return ResponseService.success(res, "Demo request updated", row);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
 export {
-    dashboard, listHotels, toggleHotelStatus, assignHotelPlan, updateHotelRating,
+    ownerResetLink, dashboard, listHotels, toggleHotelStatus, assignHotelPlan, updateHotelRating,
     listSubscriptions, approveSubscription,
     listPlans, savePlan, listComplaints, updateComplaint, listSupport, updateSupport,
-    getPlatformSettings, updatePlatformSettings,
+    getPlatformSettings, updatePlatformSettings, listDemoRequests, updateDemoRequest,
 };

@@ -1,6 +1,7 @@
 import { Op } from "sequelize";
-import { orderModel, orderItemModel, guestModel, billModel, alertModel, tableModel, tableSessionModel } from "../model/index.js";
+import { orderModel, orderItemModel, guestModel, billModel, alertModel, tableModel, tableSessionModel, refundModel } from "../model/index.js";
 import { money } from "./hotelScope.js";
+import { startOfToday } from "./businessDay.js";
 
 export const orderLabel = (no) => `BYO-${no}`;
 
@@ -29,6 +30,7 @@ export const orderDto = (o, tableNo, billNo = null) => ({
     statusAt: new Date(o.status_at).getTime(),
     paidBill: billNo || undefined,
     viaQr: o.via_qr,
+    byStaff: !!o.fk_staff_id,
     seen: !!o.seen_at,
     geo: o.geo_state ?? "na",
     geoDistance: o.geo_distance_m ?? null,
@@ -50,14 +52,18 @@ export const mergeLines = (orders) => {
     return [...merged.values()];
 };
 
-export const totalsOf = (subtotal, rate, serviceRate = 0) => {
+/** Chhoot pehle ghatti hai, phir bachi rakam par service charge aur tax */
+export const totalsOf = (subtotal, rate, serviceRate = 0, discount = 0) => {
     const sub = money(subtotal);
-    const serviceCharge = money(sub * Number(serviceRate || 0));
-    const tax = money((sub + serviceCharge) * Number(rate || 0));
-    return { subtotal: sub, serviceCharge, tax, total: money(sub + serviceCharge + tax) };
+    const off = money(Math.min(discount, sub));
+    const net = money(sub - off);
+    const serviceCharge = money(net * Number(serviceRate || 0));
+    const tax = money((net + serviceCharge) * Number(rate || 0));
+    return { subtotal: sub, discount: off, serviceCharge, tax, total: money(net + serviceCharge + tax) };
 };
 
 export const receiptDto = (b, tableNo, orders, clientIdOf) => ({
+    pk: b.pk_bill_id,
     billNo: b.bill_no,
     table: tableNo,
     session: b.fk_session_id,
@@ -69,8 +75,11 @@ export const receiptDto = (b, tableNo, orders, clientIdOf) => ({
     methodName: b.method_name,
     taxLabel: b.tax_label || "GST",
     lines: mergeLines(orders),
+    discountReason: b.discount_reason ?? "",
+    refunded: Number(b.refunded_amount || 0),
     totals: {
         subtotal: Number(b.subtotal),
+        discount: Number(b.discount || 0),
         serviceCharge: Number(b.service_charge || 0),
         tax: Number(b.tax),
         total: Number(b.total),
@@ -103,8 +112,8 @@ export const snapshot = async ({ hotelId, tableIds = null, includeTodayBills = f
         : [];
 
     const billWhere = includeTodayBills
-        ? { fk_hotel_id: hotelId, [Op.or]: [{ fk_session_id: sessionIds }, { paid_at: { [Op.gte]: startOfToday() } }] }
-        : { fk_hotel_id: hotelId, fk_session_id: sessionIds };
+        ? { fk_hotel_id: hotelId, is_void: false, [Op.or]: [{ fk_session_id: sessionIds }, { paid_at: { [Op.gte]: startOfToday() } }] }
+        : { fk_hotel_id: hotelId, is_void: false, fk_session_id: sessionIds };
     const bills = sessionIds.length || includeTodayBills ? await billModel.findAll({ where: billWhere, order: [["pk_bill_id", "ASC"]] }) : [];
     const billNoById = new Map(bills.map((b) => [b.pk_bill_id, b.bill_no]));
 
@@ -127,7 +136,13 @@ export const snapshot = async ({ hotelId, tableIds = null, includeTodayBills = f
         order: [["pk_alert_id", "ASC"]],
     });
 
+    // Aaj wapas kiya paisa, taaki counter ki "aaj ki bikri" report se mile
+    const todayRefunds = includeTodayBills
+        ? money((await refundModel.sum("amount", { where: { fk_hotel_id: hotelId, refunded_at: { [Op.gte]: startOfToday() } } })) || 0)
+        : 0;
+
     return {
+        todayRefunds,
         sessions: sessionByTable,
         orders: orders.map((o) => orderDto(o, tableNo.get(o.fk_table_id), billNoById.get(o.fk_bill_id))),
         receipts: bills.map((b) =>
@@ -141,10 +156,4 @@ export const snapshot = async ({ hotelId, tableIds = null, includeTodayBills = f
             done: false,
         })),
     };
-};
-
-export const startOfToday = () => {
-    const d = new Date();
-    d.setHours(0, 0, 0, 0);
-    return d;
 };

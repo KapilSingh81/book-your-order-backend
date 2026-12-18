@@ -1,5 +1,5 @@
 import express from "express";
-import { live, setStatus, voidOrder, streamEvents } from "../controller/orderController.js";
+import { live, setStatus, voidOrder, placeByStaff, streamEvents } from "../controller/orderController.js";
 import Auth, { allow } from "../middleware/auth.js";
 
 const orderRouter = express.Router();
@@ -25,6 +25,20 @@ orderRouter.use(Auth, allow("counter", "kitchen"));
  *         description: "{ sessions, orders, receipts, alerts }"
  */
 orderRouter.get("/live", live);
+
+/**
+ * @swagger
+ * /api/order/staff:
+ *   post:
+ *     summary: Staff takes an order for a guest without a phone
+ *     tags: [Order]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       201:
+ *         description: Order placed
+ */
+orderRouter.post("/staff", allow("counter"), placeByStaff);
 
 /**
  * @swagger

@@ -36,3 +36,18 @@ owner: sab kuch | counter: orders, payment, table close | kitchen: orders, dish 
 - **Location check** (Hotel page, owner): `off` / `warn` (ticket shows "Outside hotel") / `block` (order refused). The phone's location is read only when ordering.
 - **Remove order**: `POST /api/order/void/:id` while the order is still "placed". Never billed; customer sees "cancelled by the hotel".
 - New DB columns are created by `sync({alter})`; in production add them with a migration.
+
+## Day report (owner)
+
+`GET /api/hotel/reports/day?date=YYYY-MM-DD` (owner login, default today). Screen: `/staff/admin/reports`.
+Sales = bills paid on that day. Dish and category sales are before tax and service charge.
+
+A "day" is cut in `BUSINESS_TIMEZONE` (default `Asia/Kolkata`), not in the server's timezone.
+
+## Staff orders, discounts, refunds and passwords
+
+- **Staff order**: `POST /api/order/staff` (counter, owner) for a guest without a phone. Uses the same code as a guest order (`services/ordering.js`).
+- **Discounts**: sent with `POST /api/bill/pay` as `discount: { type: "percent" | "flat" | "coupon", value, code, reason }`. It comes off before service charge and tax. The counter can give up to `counter_discount_max` % (default 20, owner changes it on the Offers page). Coupons: `/api/coupon`.
+- **Paid bill**: wrong method `PATCH /api/bill/:id/method` (counter: today only), refund `POST /api/bill/:id/refund` (owner), cancel `POST /api/bill/:id/cancel` (owner, only while the table is still open). Refunds are only recorded, no money moves. A refund reduces the sales of the day it was given.
+- **Forgot password**: set `SMTP_*` and `PUBLIC_SITE_URL` in `.env` to send emails. Without them, the owner sets staff passwords on the Staff page, and the Super Admin makes a one-time link for an owner.
+- **Sign-in limit**: 10 wrong passwords per email (50 per IP) in 15 minutes.

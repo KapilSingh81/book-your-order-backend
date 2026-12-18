@@ -48,6 +48,8 @@ export const hotelModel = dbConnect.define("hotel_master", {
     tax_label: { type: DataTypes.STRING(20), allowNull: false, defaultValue: "GST" },
     split_tax: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
     service_charge_rate: { type: DataTypes.DECIMAL(5, 4), allowNull: false, defaultValue: 0 },
+    // Counter bina owner ke itne % tak chhoot de sakta hai
+    counter_discount_max: { type: DataTypes.DECIMAL(5, 2), allowNull: false, defaultValue: 20 },
     theme_config: { type: DataTypes.TEXT, allowNull: true },
     portal_content: { type: DataTypes.TEXT, allowNull: true },
 }, {

@@ -3,14 +3,15 @@ import path from "path";
 import { Op } from "sequelize";
 import ResponseService from "../utils/httpService.js";
 import {
-    hotelModel, orderStageModel, orderModel, orderItemModel, billModel,
+    hotelModel, orderStageModel, orderModel, orderItemModel, billModel, refundModel,
     guestModel, tableModel, planModel, subscriptionModel,
 } from "../model/index.js";
 import { DEFAULT_ORDER_STAGES, seedDefaultStages } from "../model/orderStageModel.js";
 import { hotelIdOf, isBlank, toBool, toId, slugify } from "../utils/hotelScope.js";
 import { parseTheme, parseContent } from "../utils/hotelConfig.js";
 import { effectivePlanOf, usageOf } from "../services/planLimits.js";
-import { orderLabel, startOfToday } from "../utils/serialize.js";
+import { orderLabel } from "../utils/serialize.js";
+import { addDays, dayKey, endOfDay, parseDayKey, startOfDay, startOfToday } from "../utils/businessDay.js";
 
 const UPLOAD_DIR = "uploads";
 const removeFile = (filename) => { if (filename) fs.unlink(path.join(UPLOAD_DIR, filename), () => {}); };
@@ -371,28 +372,23 @@ const deleteStage = async (req, res) => {
 const dashboard = async (req, res) => {
     try {
         const hotelId = hotelIdOf(req);
-        const parseDay = (v, endOfDay) => {
-            if (isBlank(v) || !/^\d{4}-\d{2}-\d{2}$/.test(String(v))) return null;
-            const d = new Date(`${v}T00:00:00`);
-            if (isNaN(d)) return null;
-            if (endOfDay) d.setHours(23, 59, 59, 999);
-            return d;
-        };
-        const to = parseDay(req.query.to, true) ?? new Date();
-        const defaultFrom = new Date(to);
-        defaultFrom.setDate(defaultFrom.getDate() - 6);
-        defaultFrom.setHours(0, 0, 0, 0);
-        const from = parseDay(req.query.from, false) ?? defaultFrom;
+        const toKey = parseDayKey(req.query.to) ?? dayKey();
+        const fromKey = parseDayKey(req.query.from) ?? addDays(toKey, -6);
+        if (fromKey > toKey) return ResponseService.badRequest(res, "The start date must be before the end date");
+        const from = startOfDay(fromKey);
+        const to = endOfDay(toKey);
 
-        const spanMs = Math.max(86400000, to.getTime() - from.getTime());
-        const prevFrom = new Date(from.getTime() - spanMs);
+        // Utne hi din pehle ka period
+        const days = Math.round((Date.parse(toKey) - Date.parse(fromKey)) / 86400000) + 1;
+        const prevFrom = startOfDay(addDays(fromKey, -days));
         const prevTo = new Date(from.getTime() - 1);
 
-        const [{ plan, expired }, usage, bills, prevBills, ordersInRange, todayOrders, recentOrders, tables] = await Promise.all([
+        const [{ hotel, plan, expired }, usage, bills, prevBills, refunds, ordersInRange, todayOrders, recentOrders, tables] = await Promise.all([
             effectivePlanOf(hotelId),
             usageOf(hotelId),
-            billModel.findAll({ where: { fk_hotel_id: hotelId, paid_at: { [Op.between]: [from, to] } }, order: [["paid_at", "ASC"]] }),
-            billModel.findAll({ where: { fk_hotel_id: hotelId, paid_at: { [Op.between]: [prevFrom, prevTo] } } }),
+            billModel.findAll({ where: { fk_hotel_id: hotelId, is_void: false, paid_at: { [Op.between]: [from, to] } }, order: [["paid_at", "ASC"]] }),
+            billModel.findAll({ where: { fk_hotel_id: hotelId, is_void: false, paid_at: { [Op.between]: [prevFrom, prevTo] } } }),
+            refundModel.findAll({ where: { fk_hotel_id: hotelId, refunded_at: { [Op.between]: [prevFrom, to] } } }),
             orderModel.findAll({ where: { fk_hotel_id: hotelId, is_void: false, createdAt: { [Op.between]: [from, to] } } }),
             orderModel.count({ where: { fk_hotel_id: hotelId, is_void: false, createdAt: { [Op.gte]: startOfToday() } } }),
             orderModel.findAll({
@@ -405,19 +401,25 @@ const dashboard = async (req, res) => {
         ]);
 
         const tableNo = new Map(tables.map((t) => [t.pk_table_id, t.table_number]));
-        const revenue = bills.reduce((s, b) => s + Number(b.total), 0);
-        const prevRevenue = prevBills.reduce((s, b) => s + Number(b.total), 0);
+        // Refund jis din diya usi din ki bikri se ghatta hai (day report jaisa hi)
+        const given = (a, b) => refunds.filter((r) => r.refunded_at >= a && r.refunded_at <= b).reduce((s, r) => s + Number(r.amount), 0);
+        const revenue = bills.reduce((s, b) => s + Number(b.total), 0) - given(from, to);
+        const prevRevenue = prevBills.reduce((s, b) => s + Number(b.total), 0) - given(prevFrom, prevTo);
         const growthPct = prevRevenue > 0 ? Math.round(((revenue - prevRevenue) / prevRevenue) * 1000) / 10 : (revenue > 0 ? 100 : 0);
 
         const guestIds = new Set(ordersInRange.map((o) => o.fk_guest_id));
         const dailyMap = new Map();
         for (const b of bills) {
-            const key = new Date(b.paid_at).toISOString().slice(0, 10);
+            const key = dayKey(b.paid_at);
             dailyMap.set(key, Math.round(((dailyMap.get(key) ?? 0) + Number(b.total)) * 100) / 100);
         }
+        for (const r of refunds) {
+            if (r.refunded_at < from) continue;
+            const key = dayKey(r.refunded_at);
+            dailyMap.set(key, Math.round(((dailyMap.get(key) ?? 0) - Number(r.amount)) * 100) / 100);
+        }
         const series = [];
-        for (let d = new Date(from); d <= to; d.setDate(d.getDate() + 1)) {
-            const key = d.toISOString().slice(0, 10);
+        for (let key = fromKey; key <= toKey; key = addDays(key, 1)) {
             series.push({ date: key, revenue: dailyMap.get(key) ?? 0 });
             if (series.length >= 60) break;
         }
@@ -437,6 +439,15 @@ const dashboard = async (req, res) => {
             from,
             to,
             usage,
+            // Naye owner ke liye: kaunse kaam abhi baaki hain
+            setup: {
+                logo: !!hotel?.logo,
+                banner: !!hotel?.cover_image,
+                menu: usage.dishes > 0,
+                tables: usage.tables > 0,
+                staff: usage.staff > 0,
+                firstOrder: recentOrders.length > 0,
+            },
             plan: plan ? {
                 id: plan.pk_plan_id,
                 code: plan.plan_code,
