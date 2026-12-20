@@ -178,3 +178,43 @@ export const snapshot = async ({ hotelId, tableIds = null, includeTodayBills = f
         })),
     };
 };
+
+/**
+ * Customer ki purani history (table clear hone ke baad bhi): is phone (client_id) ne is hotel me jahan-jahan
+ * khaya, wahan ke paid bills. Apna bill + us table ka "whole table" bill (jo usne saath me bhara).
+ * client_id sirf us phone ke paas hota hai (doosre guests ko kabhi nahi dikhta), wahi yahan saboot hai.
+ */
+export const guestHistory = async ({ hotelId, clientId, limit = 50 }) => {
+    const guests = await guestModel.findAll({
+        where: { client_id: clientId },
+        include: [{ model: tableSessionModel, as: "session", attributes: ["pk_session_id", "fk_hotel_id"], where: { fk_hotel_id: hotelId }, required: true }],
+        attributes: ["pk_guest_id", "fk_session_id"],
+    });
+    if (!guests.length) return [];
+    const myGuestIds = guests.map((g) => g.pk_guest_id);
+    const sessionIds = [...new Set(guests.map((g) => g.fk_session_id))];
+
+    const bills = await billModel.findAll({
+        where: {
+            fk_hotel_id: hotelId,
+            is_void: false,
+            fk_session_id: sessionIds,
+            [Op.or]: [{ fk_guest_id: myGuestIds }, { fk_guest_id: null }],
+        },
+        order: [["paid_at", "DESC"]],
+        limit,
+    });
+    if (!bills.length) return [];
+
+    const tables = await tableModel.findAll({ where: { pk_table_id: [...new Set(bills.map((b) => b.fk_table_id))] }, attributes: ["pk_table_id", "table_number"] });
+    const tableNo = new Map(tables.map((t) => [t.pk_table_id, t.table_number]));
+    const billOrders = await orderModel.findAll({
+        where: { fk_bill_id: bills.map((b) => b.pk_bill_id) },
+        include: [{ model: orderItemModel, as: "items" }],
+    });
+    const ordersByBill = new Map();
+    for (const o of billOrders) ordersByBill.set(o.fk_bill_id, [...(ordersByBill.get(o.fk_bill_id) ?? []), o]);
+    const viewer = { clientId };
+    const mine = new Set(myGuestIds);
+    return bills.map((b) => receiptDto(b, tableNo.get(b.fk_table_id) ?? 0, ordersByBill.get(b.pk_bill_id) ?? [], (id) => (mine.has(id) ? clientId : null), viewer));
+};

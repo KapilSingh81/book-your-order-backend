@@ -2,7 +2,7 @@ import express from "express";
 import {
     platformConfig, publicPlans, hotelsList, menu, tableState, placeOrder,
     updateGuestOrder, cancelGuestOrder, updateGuestProfile,
-    raiseAlert, customerPay, raiseComplaint, myComplaints, createPublicSupport,
+    raiseAlert, customerPay, raiseComplaint, myComplaints, myHistory, createPublicSupport,
     createDemoRequest, rateDishes, streamEvents,
 } from "../controller/publicController.js";
 import { rateLimit } from "../middleware/rateLimit.js";
@@ -30,5 +30,6 @@ publicRouter.post("/:slug/pay", perMin(20), customerPay);
 publicRouter.post("/:slug/rate-dishes", perMin(25), rateDishes);
 publicRouter.post("/:slug/complaint", perMin(15), raiseComplaint);
 publicRouter.get("/:slug/complaints", perMin(60), myComplaints);
+publicRouter.get("/:slug/history", perMin(60), myHistory);
 
 export default publicRouter;

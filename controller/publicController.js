@@ -11,7 +11,7 @@ import { toInt, isBlank } from "../utils/hotelScope.js";
 import { cleanClientId } from "../utils/clientId.js";
 import { hotelDto, hotelStagesOf, stageDto } from "./hotelController.js";
 import { methodDto } from "./paymentMethodController.js";
-import { snapshot, orderDto } from "../utils/serialize.js";
+import { snapshot, orderDto, guestHistory } from "../utils/serialize.js";
 import {
     cleanGuest, cleanNote, cleanRequestId, validateItems, openSession, createOrder, findOrderFull, changeOrder, replaceItems,
 } from "../services/ordering.js";
@@ -616,6 +616,20 @@ const myComplaints = async (req, res) => {
     }
 };
 
+/** GET /public/:slug/history?client_id= : table clear hone ke baad bhi customer apne purane bills dekh / download kar sake */
+const myHistory = async (req, res) => {
+    try {
+        const hotel = await hotelModel.findOne({ where: { hotel_slug: String(req.params.slug), is_deleted: false }, attributes: ["pk_hotel_id"] });
+        if (!hotel) return ResponseService.notFound(res, "Hotel not found");
+        const clientId = cleanClientId(req.query.client_id);
+        if (!clientId) return ResponseService.success(res, "History retrieved", []);
+        const receipts = await guestHistory({ hotelId: hotel.pk_hotel_id, clientId });
+        return ResponseService.success(res, "History retrieved", receipts);
+    } catch (e) {
+        return ResponseService.error(res, e.message);
+    }
+};
+
 const createPublicSupport = async (req, res) => {
     try {
         const { contact_name, contact_info, subject, description, priority } = req.body;
@@ -746,6 +760,6 @@ const createDemoRequest = async (req, res) => {
 export {
     platformConfig, publicPlans, hotelsList, menu, tableState, placeOrder,
     updateGuestOrder, cancelGuestOrder, updateGuestProfile,
-    raiseAlert, customerPay, raiseComplaint, myComplaints, createPublicSupport,
+    raiseAlert, customerPay, raiseComplaint, myComplaints, myHistory, createPublicSupport,
     createDemoRequest, rateDishes, streamEvents,
 };
