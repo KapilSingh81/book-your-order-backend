@@ -7,8 +7,6 @@
 /bazel-out
 
 # Secrets (never commit real env files)
-!.env.example
-
 # Node
 /node_modules
 npm-debug.log
