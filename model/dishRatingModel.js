@@ -14,5 +14,6 @@ export const dishRatingModel = dbConnect.define("dish_rating", {
     indexes: [
         { fields: ["fk_dish_id"] },
         { unique: true, fields: ["fk_dish_id", "client_id"] },
+        { name: "dish_rating_hotel_updated", fields: ["fk_hotel_id", "updatedAt"] },
     ],
 });

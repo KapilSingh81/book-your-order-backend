@@ -1,7 +1,11 @@
 import ResponseService from "../utils/httpService.js";
 
-/** Chhota in-memory limiter (public routes ke liye). Bade deployment me express-rate-limit/redis use karo */
-export const rateLimit = ({ windowMs = 60_000, max = 40, keyBy = null, failuresOnly = false, message = "Too many requests. Please slow down" } = {}) => {
+/**
+ * Chhota in-memory limiter (public routes ke liye). Bade deployment me express-rate-limit/redis use karo.
+ * Default key = IP. keyBy(req) do to IP + wo value. ipless:true ho to sirf keyBy ki value (IP badalne se bypass na ho,
+ * jaise login me ek email ke liye). Client ki bheji cheez (client_id waghera) par akele limit mat lagao: wo badal sakta hai.
+ */
+export const rateLimit = ({ windowMs = 60_000, max = 40, keyBy = null, ipless = false, failuresOnly = false, message = "Too many requests. Please slow down" } = {}) => {
     const hits = new Map();
     setInterval(() => {
         const now = Date.now();
@@ -9,8 +13,9 @@ export const rateLimit = ({ windowMs = 60_000, max = 40, keyBy = null, failuresO
     }, windowMs).unref();
 
     return (req, res, next) => {
-        const extra = keyBy ? keyBy(req) : "";
-        const key = extra ? `${req.ip}:${extra}` : req.ip;
+        const extra = keyBy ? String(keyBy(req) ?? "") : "";
+        if (ipless && !extra) return next();
+        const key = ipless ? `k:${extra}` : (extra ? `${req.ip}:${extra}` : req.ip);
         const now = Date.now();
         let entry = hits.get(key);
         if (!entry || entry.reset < now) {

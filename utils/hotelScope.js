@@ -24,7 +24,7 @@ export const toInt = (value, fallback) => {
     return value !== undefined && value !== null && value !== "" && Number.isInteger(n) ? n : fallback;
 };
 
-export const money = (n) => Math.round(Number(n) * 100) / 100;
+export const money = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 export const slugify = (text) =>
     String(text).toLowerCase().normalize("NFKD").replace(/[^\w\s-]/g, "").trim().replace(/[\s_]+/g, "-").replace(/-+/g, "-").slice(0, 50) || "hotel";

@@ -31,7 +31,8 @@ export const hotelModel = dbConnect.define("hotel_master", {
     is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
     whatsapp_number: { type: DataTypes.STRING(20), allowNull: true },
     whatsapp_notify_enabled: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
-    google_rating: { type: DataTypes.DECIMAL(2, 1), allowNull: false, defaultValue: 4.5 },
+    // 0 = no rating yet (frontend hides it). Real value comes from guest ratings / owner input
+    google_rating: { type: DataTypes.DECIMAL(2, 1), allowNull: false, defaultValue: 0 },
     google_reviews_count: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
     fk_plan_id: { type: DataTypes.INTEGER, allowNull: true },
     plan_expires_at: { type: DataTypes.DATE, allowNull: true },

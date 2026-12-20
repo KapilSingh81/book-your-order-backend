@@ -1,6 +1,6 @@
 import webpush from "web-push";
-import { Op } from "sequelize";
-import { pushSubscriptionModel, orderModel, tableModel } from "../model/index.js";
+import { dbConnect } from "../config/db.config.js";
+import { pushSubscriptionModel, tableModel } from "../model/index.js";
 import { orderLabel } from "../utils/serialize.js";
 
 const pub = () => process.env.VAPID_PUBLIC_KEY || "";
@@ -63,22 +63,41 @@ export const notifyAlert = (hotelId, type, tableNo, guestName) =>
     }, ["counter"]);
 
 /**
- * Har kuch der me chalao: jo order STALE_ORDER_MIN minute se "placed" hai aur kisi ne start nahi kiya,
+ * Har kuch der me chalao: jo order STALE_ORDER_MIN minute se hotel ki pehli stage me pada hai (kisi ne start nahi kiya),
  * uske liye staff ko dubara push (ek order ke liye ek hi baar).
+ * - sirf pichhle 2 ghante ke, bina bill ke, void nahi
+ * - status = "placed" ya hotel ki configured is_initial stage
+ * - rows UPDATE ... RETURNING se "claim" hoti hain: do instance ek hi order ka push do baar nahi bhejte
  */
 export const checkStaleOrders = async () => {
     if (!ready) return;
-    const mins = Number(process.env.STALE_ORDER_MIN || 3);
-    const stale = await orderModel.findAll({
-        where: { status: "placed", is_void: false, stale_notified_at: null, createdAt: { [Op.lt]: new Date(Date.now() - mins * 60_000) } },
-        limit: 50,
-    });
-    for (const o of stale) {
-        const table = await tableModel.findOne({ where: { pk_table_id: o.fk_table_id } });
-        await o.update({ stale_notified_at: new Date() });
+    const mins = Math.max(1, Number(process.env.STALE_ORDER_MIN) || 3);
+    const [claimed] = await dbConnect.query(`
+        UPDATE "order_master" AS o SET "stale_notified_at" = NOW()
+        WHERE o."pk_order_id" IN (
+            SELECT c."pk_order_id" FROM "order_master" AS c
+            WHERE c."stale_notified_at" IS NULL AND c."fk_bill_id" IS NULL AND c."is_void" = false
+              AND c."createdAt" > NOW() - INTERVAL '2 hours'
+              AND c."createdAt" < NOW() - (:mins * INTERVAL '1 minute')
+              AND (c."status" = 'placed' OR EXISTS (
+                    SELECT 1 FROM "hotel_order_stage" AS s
+                    WHERE s."fk_hotel_id" = c."fk_hotel_id" AND s."is_initial" = true AND s."stage_key" = c."status"))
+            ORDER BY c."createdAt"
+            LIMIT 50
+            FOR UPDATE SKIP LOCKED
+        ) AND o."stale_notified_at" IS NULL
+        RETURNING o."pk_order_id", o."order_no", o."fk_hotel_id", o."fk_table_id"`,
+    { replacements: { mins } });
+    if (!claimed?.length) return;
+
+    const tableIds = [...new Set(claimed.map((o) => o.fk_table_id))];
+    const tables = await tableModel.findAll({ where: { pk_table_id: tableIds }, attributes: ["pk_table_id", "table_number"], raw: true });
+    const tableNo = new Map(tables.map((t) => [t.pk_table_id, t.table_number]));
+
+    for (const o of claimed) {
         await notifyStaff(o.fk_hotel_id, {
             title: `Order ${orderLabel(o.order_no)} is waiting`,
-            body: `Table ${table?.table_number ?? "?"} - nobody has started it for ${mins}+ minutes`,
+            body: `Table ${tableNo.get(o.fk_table_id) ?? "?"} - nobody has started it for ${mins}+ minutes`,
             url: "/staff/kitchen", tag: `stale-${o.pk_order_id}`, kind: "stale",
         });
     }

@@ -11,6 +11,10 @@ import {
 import { guestLabel } from "../services/billing.js";
 import { notifyNewOrder } from "../services/push.js";
 import { emitHotelUpdate, subscribeStaff } from "../services/events.js";
+import { tokenIsStale } from "../services/passwordReset.js";
+
+const SSE_ROLES = ["owner", "counter", "kitchen"];
+const SSE_TICKET_SEC = 60;
 
 /**
  * Counter / kitchen ka live data: abhi khule sabhi tables ke orders, bills (aaj ke), alerts.
@@ -124,35 +128,68 @@ const placeByStaff = async (req, res) => {
     }
 };
 
-const streamEvents = async (req, res) => {
+/**
+ * EventSource header nahi bhej sakta, isliye login token URL me jata tha (logs / history me leak).
+ * Ab: pehle POST /api/order/events/ticket (normal Bearer login se) -> 60 second ka chhota ticket,
+ * phir GET /api/order/events?ticket=... Ticket sirf connect ke waqt check hota hai.
+ */
+const eventsTicket = async (req, res) => {
     try {
-        const rawAuth = req.headers["authorization"];
-        const token = req.query.token ? String(req.query.token) : (rawAuth?.startsWith("Bearer ") ? rawAuth.slice(7) : "");
-        if (!token) return ResponseService.unauthorized(res, "Unauthorized");
+        if (!SSE_ROLES.includes(req.user.role) || !req.user.fk_hotel_id) return ResponseService.forbidden(res, "Forbidden");
+        const ticket = jwt.sign(
+            { sub: String(req.user.pk_staff_id), hotel: req.user.fk_hotel_id, role: req.user.role, typ: "sse" },
+            process.env.JWT_SECRET,
+            { algorithm: "HS256", expiresIn: SSE_TICKET_SEC },
+        );
+        return ResponseService.success(res, "Success", { ticket, expires_in: SSE_TICKET_SEC });
+    } catch (error) {
+        return ResponseService.error(res, error.message);
+    }
+};
 
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        if (decoded?.kind === "refresh") return ResponseService.unauthorized(res, "Invalid token");
+const streamEvents = async (req, res) => {
+    let decoded;
+    try {
+        const ticket = String(req.query.ticket ?? "");
+        if (!ticket) return ResponseService.unauthorized(res, "Unauthorized");
+        decoded = jwt.verify(ticket, process.env.JWT_SECRET, { algorithms: ["HS256"] });
+    } catch {
+        return ResponseService.unauthorized(res, "Invalid or expired ticket");
+    }
+    try {
+        // Sirf SSE ticket. Normal access token query string me nahi chalega
+        if (decoded?.typ !== "sse" || !decoded?.sub) return ResponseService.unauthorized(res, "Invalid ticket");
+
+        // Wahi checks jo Auth middleware karta hai: staff active, password badla to purana ticket band, hotel active
         const staff = await staffModel.findOne({
-            where: { pk_staff_id: decoded.id, is_deleted: false, status: true },
+            where: { pk_staff_id: toId(decoded.sub), is_deleted: false },
             include: [{ model: roleModel, as: "role", attributes: ["name"] }],
         });
-        const role = String(staff?.role?.name ?? "").toLowerCase();
-        if (!staff || !["owner", "counter", "kitchen"].includes(role) || !staff.fk_hotel_id) {
+        if (!staff || !staff.status) return ResponseService.unauthorized(res, "Unauthorized");
+        if (tokenIsStale(decoded, staff)) return ResponseService.unauthorized(res, "Your password was changed - Please login again");
+        const role = String(staff.role?.name ?? "").toLowerCase();
+        if (!SSE_ROLES.includes(role) || !staff.fk_hotel_id || Number(decoded.hotel) !== staff.fk_hotel_id) {
             return ResponseService.forbidden(res, "Forbidden");
         }
         const hotel = await hotelModel.findOne({ where: { pk_hotel_id: staff.fk_hotel_id, is_deleted: false } });
         if (!hotel || hotel.is_active === false) return ResponseService.forbidden(res, "Hotel inactive");
 
         res.setHeader("Content-Type", "text/event-stream");
-        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
         res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
         res.flushHeaders?.();
         res.write(`event: connected\ndata: ${JSON.stringify({ hotelId: staff.fk_hotel_id })}\n\n`);
         const unsubscribe = subscribeStaff(staff.fk_hotel_id, res);
-        req.on("close", unsubscribe);
-    } catch {
-        return ResponseService.unauthorized(res, "Invalid or expired token");
+        let done = false;
+        const cleanup = () => { if (!done) { done = true; unsubscribe(); } };
+        req.on("close", cleanup);
+        res.on("close", cleanup);
+        res.on("error", cleanup);
+    } catch (error) {
+        if (!res.headersSent) return ResponseService.error(res, error.message);
+        return res.end();
     }
 };
 
-export { live, setStatus, voidOrder, placeByStaff, streamEvents };
+export { live, setStatus, voidOrder, placeByStaff, streamEvents, eventsTicket };

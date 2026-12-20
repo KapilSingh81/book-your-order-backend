@@ -1,19 +1,16 @@
 import bcrypt from "bcrypt";
-import { dbConnect } from "../config/db.config.js";
-import { roleModel, planModel, staffModel, hotelModel } from "../model/index.js";
+import { roleModel, planModel, staffModel } from "../model/index.js";
 import { DEFAULT_PLANS } from "../model/planModel.js";
-import { seedDefaultStages } from "../model/orderStageModel.js";
 import { getPlatformConfig } from "../model/platformConfigModel.js";
 
 export const ROLES = ["super_admin", "owner", "counter", "kitchen"];
 
-/** Roles, default plans, Super Admin aur existing hotels ke default order stages ensure karo */
+/**
+ * Boot-time seeding: only cheap, idempotent inserts (roles, default plans, platform config row,
+ * first Super Admin). Schema fixes and per-hotel backfills live in scripts/db-maintenance.js
+ * (npm run db:maintain) so they never run on every boot.
+ */
 export const seedRoles = async () => {
-    // Existing DB me staff_master.fk_hotel_id pehle NOT NULL tha -> super_admin ke liye NULL allow karo
-    try {
-        await dbConnect.query('ALTER TABLE "staff_master" ALTER COLUMN "fk_hotel_id" DROP NOT NULL;');
-    } catch { /* already nullable or table just created */ }
-
     for (const name of ROLES) {
         const [role] = await roleModel.findOrCreate({ where: { name }, defaults: { name } });
         if (role.is_deleted || !role.status) await role.update({ is_deleted: false, status: true });
@@ -24,38 +21,25 @@ export const seedRoles = async () => {
     }
     await getPlatformConfig();
 
-    // Default Super Admin (reads .env SUPER_ADMIN_EMAIL & SUPER_ADMIN_PASSWORD)
+    // First Super Admin from env. No hardcoded fallback credentials.
+    const superEmail = (process.env.SUPER_ADMIN_EMAIL || "").trim().toLowerCase();
+    const superPassword = process.env.SUPER_ADMIN_PASSWORD || "";
+    if (!superEmail || !superPassword) {
+        console.warn("SUPER_ADMIN_EMAIL / SUPER_ADMIN_PASSWORD not set: skipping Super Admin creation");
+        return;
+    }
     const superRole = await roleModel.findOne({ where: { name: "super_admin", is_deleted: false } });
-    const superEmail = (process.env.SUPER_ADMIN_EMAIL || "superadmin@bookyourorder.in").trim().toLowerCase();
-    const superPassword = process.env.SUPER_ADMIN_PASSWORD || "SuperAdmin@123";
-    if (superRole) {
-        const existingSuper = await staffModel.findOne({ where: { email: superEmail } });
-        if (!existingSuper) {
-            await staffModel.create({
-                fk_hotel_id: null,
-                fk_role_id: superRole.id,
-                staff_name: "Platform Super Admin",
-                email: superEmail,
-                password_hash: await bcrypt.hash(superPassword, 10),
-            });
-            console.log(`Super Admin created in DB: ${superEmail}`);
-        } else {
-            await existingSuper.update({
-                fk_hotel_id: null,
-                fk_role_id: superRole.id,
-                status: true,
-                is_deleted: false,
-            });
-        }
+    if (!superRole) return;
+    const existingSuper = await staffModel.findOne({ where: { email: superEmail } });
+    if (!existingSuper) {
+        await staffModel.create({
+            fk_hotel_id: null,
+            fk_role_id: superRole.id,
+            staff_name: "Platform Super Admin",
+            email: superEmail,
+            password_hash: await bcrypt.hash(superPassword, 10),
+        });
+        console.log("Super Admin account created from SUPER_ADMIN_EMAIL");
     }
-
-    // Backfill existing hotels with default plan & order stages if missing
-    const freePlan = await planModel.findOne({ where: { plan_code: "free" } });
-    const hotels = await hotelModel.findAll({ where: { is_deleted: false } });
-    for (const h of hotels) {
-        if (!h.fk_plan_id && freePlan) {
-            await h.update({ fk_plan_id: freePlan.pk_plan_id });
-        }
-        await seedDefaultStages(h.pk_hotel_id);
-    }
+    // Existing account is left as-is: a disabled / deleted Super Admin stays disabled.
 };

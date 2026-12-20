@@ -35,5 +35,9 @@ export const billModel = dbConnect.define("bill_master", {
     tableName: "bill_master",
     freezeTableName: true,
     timestamps: true,
-    indexes: [{ fields: ["fk_hotel_id", "paid_at"] }, { fields: ["fk_session_id"] }],
+    indexes: [
+        { fields: ["fk_hotel_id", "paid_at"] },
+        { fields: ["fk_session_id"] },
+        { name: "bill_master_hotel_bill_no_uq", unique: true, fields: ["fk_hotel_id", "bill_no"] },
+    ],
 });

@@ -10,16 +10,27 @@ import { staffModel, roleModel, hotelModel, paymentMethodModel, planModel } from
 import { DEFAULT_PAYMENT_METHODS } from "../model/paymentMethodModel.js";
 import { seedDefaultStages } from "../model/orderStageModel.js";
 import { getPlatformConfig } from "../model/platformConfigModel.js";
-import { consumeResetToken, createResetToken, tokenIsStale } from "../services/passwordReset.js";
+import { consumeResetToken, createResetToken, tokenIsStale, passwordStamp } from "../services/passwordReset.js";
 import { mailReady, sendResetMail, siteUrl } from "../services/mailer.js";
 import { isBlank, slugify } from "../utils/hotelScope.js";
+import { UPLOAD_DIR } from "../config/uploads.js";
 
 const SALT_ROUNDS = 10;
 const MIN_PASSWORD = 8;
 const ACCESS_TTL_SEC = Math.max(60, Number(process.env.JWT_ACCESS_TTL_SEC) || 3600); // 1 hour
 const SESSION_TTL_MS = Math.max(300_000, (Number(process.env.JWT_SESSION_TTL_HOURS) || 24) * 3600_000); // 1 day max session
+// JWT_REFRESH_SECRET .env me ho to wahi (alag secret behtar hai). Na ho to purana fallback, taaki chalu sessions na tootein
 const refreshSecret = () => process.env.JWT_REFRESH_SECRET || `${process.env.JWT_SECRET}_refresh`;
-const removeFile = (filename) => { if (filename) fs.unlink(path.join("uploads", filename), () => {}); };
+const JWT_VERIFY = { algorithms: ["HS256"] };
+
+// Email na mile tab bhi ek bcrypt compare chalao, taaki jawab ke samay se pata na chale ki account hai ya nahi
+let dummyHash = null;
+const dummyCompare = async (password) => {
+    dummyHash ??= await bcrypt.hash("not-a-real-password-placeholder", SALT_ROUNDS);
+    await bcrypt.compare(String(password), dummyHash);
+    return false;
+};
+const removeFile = (filename) => { if (filename) fs.unlink(path.join(UPLOAD_DIR, filename), () => {}); };
 const sameEmail = (email) => sqlWhere(fn("lower", col("email")), email.trim().toLowerCase());
 
 const issueTokens = (staff, sessionEnd = Date.now() + SESSION_TTL_MS) => {
@@ -57,11 +68,10 @@ const Login = async (req, res) => {
             where: { is_deleted: false, [Op.and]: [sameEmail(email)] },
             include: [{ model: roleModel, as: "role", attributes: ["id", "name"] }],
         });
-        if (!staff) return ResponseService.badRequest(res, "Invalid email or password");
-        if (!staff.status) return ResponseService.badRequest(res, "Your account is inactive, contact the owner");
-
-        const isMatch = await bcrypt.compare(String(password), staff.password_hash);
+        // Pehle password, phir "inactive". Warna bina password ke pata chal jata ki email registered hai
+        const isMatch = staff ? await bcrypt.compare(String(password), staff.password_hash) : await dummyCompare(password);
         if (!isMatch) return ResponseService.badRequest(res, "Invalid email or password");
+        if (!staff.status) return ResponseService.badRequest(res, "Your account is inactive, contact the owner");
 
         const roleName = String(staff.role?.name ?? "").toLowerCase();
         let hotel = null;
@@ -115,8 +125,10 @@ const ChangePassword = async (req, res) => {
         if (!(await bcrypt.compare(String(current_password), staff.password_hash))) {
             return ResponseService.badRequest(res, "Current password is wrong");
         }
-        await staff.update({ password_hash: await bcrypt.hash(String(new_password), SALT_ROUNDS) });
-        return ResponseService.success(res, "Password changed successfully");
+        // password_changed_at set: baaki sab devices ke purane token / refresh token band.
+        // Is device ke liye naya token pair wapas bhejte hain (iat >= stamp, isliye ye stale nahi hoga)
+        await staff.update({ password_hash: await bcrypt.hash(String(new_password), SALT_ROUNDS), password_changed_at: passwordStamp() });
+        return ResponseService.success(res, "Password changed successfully", issueTokens(staff));
     } catch (error) {
         return ResponseService.error(res, error.message);
     }
@@ -210,7 +222,7 @@ const RegisterHotel = async (req, res) => {
                 cover_image: cover?.filename ?? null,
                 latitude: la,
                 longitude: lo,
-                google_rating: cfg.default_hotel_rating ?? 4.5,
+                google_rating: cfg.default_hotel_rating ?? 0,
                 fk_plan_id: freePlan?.pk_plan_id ?? null,
             }, { transaction: t });
 
@@ -245,7 +257,7 @@ const Refresh = async (req, res) => {
 
         let decoded;
         try {
-            decoded = jwt.verify(raw, refreshSecret());
+            decoded = jwt.verify(raw, refreshSecret(), JWT_VERIFY);
         } catch {
             return ResponseService.unauthorized(res, "Session expired - Please login again");
         }

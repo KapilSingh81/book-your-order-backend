@@ -36,7 +36,22 @@ export const orderModel = dbConnect.define("order_master", {
     tableName: "order_master",
     freezeTableName: true,
     timestamps: true,
-    indexes: [{ fields: ["fk_hotel_id", "client_request_id"], unique: true }, { fields: ["fk_hotel_id", "status"] }, { fields: ["fk_session_id"] }, { fields: ["fk_hotel_id", "order_no"] }],
+    // Production: sync(alter) is off, the same indexes are created by migrations/001_indexes.sql
+    indexes: [
+        { fields: ["fk_hotel_id", "client_request_id"], unique: true },
+        { fields: ["fk_hotel_id", "status"] },
+        { fields: ["fk_session_id"] },
+        { fields: ["fk_hotel_id", "order_no"] },
+        { name: "order_master_hotel_order_no_uq", unique: true, fields: ["fk_hotel_id", "order_no"] },
+        { name: "order_master_fk_bill_id", fields: ["fk_bill_id"] },
+        { name: "order_master_hotel_created", fields: ["fk_hotel_id", "createdAt"] },
+        // Stale-order push job: only fresh, unbilled, not-yet-notified orders
+        {
+            name: "order_master_stale_pending",
+            fields: ["createdAt"],
+            where: { stale_notified_at: null, fk_bill_id: null, is_void: false },
+        },
+    ],
 });
 
 /** Order ke waqt ka snapshot: baad me dish ka naam ya price badle to purana bill nahi badalta */

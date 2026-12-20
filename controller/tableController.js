@@ -7,7 +7,11 @@ import { hotelIdOf, toId, toInt, isBlank } from "../utils/hotelScope.js";
 import { checkLimit } from "../services/planLimits.js";
 import { emitHotelUpdate } from "../services/events.js";
 
-const newToken = () => crypto.randomBytes(6).toString("base64url").replace(/[-_]/g, "x").slice(0, 8).toLowerCase();
+/**
+ * QR ka secret: 16 random bytes = 22 char base64url (~128 bit). Sirf naye table / regenerate par banta hai,
+ * purane chhape hue token (8 char) waise hi chalte rahenge
+ */
+const newToken = () => crypto.randomBytes(16).toString("base64url");
 
 const dto = (t) => ({
     pk_table_id: t.pk_table_id,
@@ -53,12 +57,15 @@ const createRange = async (req, res) => {
         }
         if (!rows.length) return ResponseService.conflict(res, "Those tables already exist");
 
-        const limitErr = await checkLimit(hotelId, "table", rows.length);
-        if (limitErr) return ResponseService.forbidden(res, limitErr.message);
-
-        const created = await tableModel.bulkCreate(rows);
+        // Limit check aur create ek transaction me, hotel row lock ke saath (race-safe)
+        const created = await dbConnect.transaction(async (t) => {
+            const limitErr = await checkLimit(hotelId, "table", rows.length, { transaction: t });
+            if (limitErr) throw Object.assign(new Error(limitErr.message), { code: "PLAN_LIMIT" });
+            return tableModel.bulkCreate(rows, { transaction: t });
+        });
         return ResponseService.created(res, `${created.length} table(s) added`, created.map(dto));
     } catch (error) {
+        if (error.code === "PLAN_LIMIT") return ResponseService.forbidden(res, error.message);
         return ResponseService.error(res, error.message);
     }
 };
@@ -119,7 +126,9 @@ const remove = async (req, res) => {
 };
 
 /**
- * Table khali karo: agle guests ke liye naya session. Jab tak kuch unpaid hai band nahi hoga (force=true ho to hoga)
+ * Table khali karo: agle guests ke liye naya session. Jab tak kuch unpaid hai band nahi hoga.
+ * force=true + reason ho to band hoga, aur bina bill ke orders usi transaction me void (cancel) ho jate hain,
+ * void_reason me "Table force-closed: <reason>" likha jata hai. Orphan (khule) orders nahi bachte.
  */
 const closeTable = async (req, res) => {
     try {
@@ -128,13 +137,23 @@ const closeTable = async (req, res) => {
         const table = await own(req, id);
         if (!table) return ResponseService.notFound(res, "Table not found");
         const force = req.body?.force === true || req.body?.force === "true";
+        const reason = String(req.body?.reason ?? "").trim().slice(0, 90);
 
+        let voided = 0;
         await dbConnect.transaction(async (t) => {
             const session = await tableSessionModel.findOne({ where: { fk_table_id: id, closed_at: null }, transaction: t, lock: t.LOCK.UPDATE });
             if (!session) return;
-            if (!force) {
-                const unpaid = await orderModel.count({ where: { fk_session_id: session.pk_session_id, fk_bill_id: null, is_void: false }, transaction: t });
-                if (unpaid > 0) throw Object.assign(new Error("Some orders on this table are not paid yet"), { code: "UNPAID" });
+            const unbilled = { fk_session_id: session.pk_session_id, fk_bill_id: null, is_void: false };
+            const unpaid = await orderModel.count({ where: unbilled, transaction: t });
+            if (unpaid > 0) {
+                if (!force) throw Object.assign(new Error("Some orders on this table are not paid yet"), { code: "UNPAID" });
+                if (!reason) throw Object.assign(new Error("Please give a reason to close this table with unpaid orders"), { code: "UNPAID" });
+                const [count] = await orderModel.update(
+                    { is_void: true, void_reason: `Table force-closed: ${reason}`.slice(0, 120) },
+                    { where: unbilled, transaction: t },
+                );
+                voided = count;
+                console.log(`[table] force-close hotel=${hotelIdOf(req)} table=${table.table_number} staff=${req.user?.pk_staff_id} voided=${count} reason="${reason}"`);
             }
             await session.update({ closed_at: new Date() }, { transaction: t });
             await alertModel.update(
@@ -143,7 +162,7 @@ const closeTable = async (req, res) => {
             );
         });
         emitHotelUpdate(hotelIdOf(req), table.table_number, "table_closed");
-        return ResponseService.success(res, "Table is free for the next guests");
+        return ResponseService.success(res, "Table is free for the next guests", { voided_orders: voided });
     } catch (error) {
         if (error.code === "UNPAID") return ResponseService.badRequest(res, error.message);
         return ResponseService.error(res, error.message);

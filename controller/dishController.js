@@ -7,7 +7,7 @@ import { dishModel, dishPortionModel, categoryModel, hotelModel } from "../model
 import { hotelIdOf, toId, isBlank, toBool, toInt } from "../utils/hotelScope.js";
 import { checkLimit } from "../services/planLimits.js";
 
-const UPLOAD_DIR = "uploads";
+import { UPLOAD_DIR } from "../config/uploads.js";
 
 const removeFile = (filename) => {
     if (!filename) return;
@@ -63,8 +63,8 @@ const dishDto = (dish, portions) => {
         ...plain,
         rating: Number(plain.rating),
         // uploaded photo ho to uska path, warna built-in illustration ka naam
-        image_url: plain.image_url ? `/${UPLOAD_DIR}/${plain.image_url}` : null,
-        image: plain.image_url ? `/${UPLOAD_DIR}/${plain.image_url}` : (plain.illustration || ""),
+        image_url: plain.image_url ? `/uploads/${plain.image_url}` : null,
+        image: plain.image_url ? `/uploads/${plain.image_url}` : (plain.illustration || ""),
         portions: (portions ?? []).map(portionDto),
     };
 };
@@ -111,6 +111,7 @@ const create = async (req, res) => {
         const hotel = await hotelModel.findOne({ where: { pk_hotel_id: hotelId, is_deleted: false } });
         if (!hotel) return fail(ResponseService.notFound, "Hotel not found");
 
+        // Jaldi wala check (saaf message ke liye). Asli race-safe check neeche transaction me hai
         const limitErr = await checkLimit(hotelId, "dish", 1);
         if (limitErr) return fail(ResponseService.forbidden, limitErr.message);
 
@@ -124,6 +125,9 @@ const create = async (req, res) => {
 
         // dish aur uske sizes saath me save hon, ya dono bilkul nahi
         const dish = await dbConnect.transaction(async (t) => {
+            // Hotel row lock karke dobara gino, taaki do request ek saath limit paar na karein
+            const lockedErr = await checkLimit(hotelId, "dish", 1, { transaction: t });
+            if (lockedErr) throw Object.assign(new Error(lockedErr.message), { code: "PLAN_LIMIT" });
             const created = await dishModel.create({
                 fk_hotel_id: hotelId,
                 fk_category_id: categoryId,
@@ -150,6 +154,7 @@ const create = async (req, res) => {
         return ResponseService.created(res, "Dish created successfully", result);
     } catch (error) {
         removeFile(image?.filename);
+        if (error.code === "PLAN_LIMIT") return ResponseService.forbidden(res, error.message);
         return ResponseService.error(res, error.message);
     }
 };

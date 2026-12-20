@@ -2,6 +2,7 @@ import bcrypt from "bcrypt";
 import validator from "validator";
 import { Op, fn, col, where as sqlWhere } from "sequelize";
 import ResponseService from "../utils/httpService.js";
+import { dbConnect } from "../config/db.config.js";
 import { staffModel, roleModel } from "../model/index.js";
 import { hotelIdOf, toId, isBlank } from "../utils/hotelScope.js";
 import { passwordStamp } from "../services/passwordReset.js";
@@ -16,6 +17,11 @@ const safe = (staff) => {
     const { password_hash, ...rest } = staff.toJSON();
     return rest;
 };
+
+/** Owner sirf ye roles de sakta hai. owner / super_admin kabhi request se assign nahi hote */
+const ASSIGNABLE_ROLES = ["counter", "kitchen"];
+const roleNameOf = (role) => String(role?.name ?? "").trim().toLowerCase();
+const limitError = (message) => Object.assign(new Error(message), { code: "PLAN_LIMIT" });
 
 const sameEmail = (email) => sqlWhere(fn("lower", col("email")), email.trim().toLowerCase());
 
@@ -46,27 +52,34 @@ const create = async (req, res) => {
 
         const role = await roleModel.findOne({ where: { id: roleId, is_deleted: false, status: true } });
         if (!role) return ResponseService.notFound(res, "Role not found");
-
-        if (String(role.name).toLowerCase() !== "owner") {
-            const limitErr = await checkLimit(hotelId, "staff", 1);
-            if (limitErr) return ResponseService.forbidden(res, limitErr.message);
+        // Privilege escalation rokne ke liye: naya staff sirf counter / kitchen ban sakta hai
+        if (!ASSIGNABLE_ROLES.includes(roleNameOf(role))) {
+            return ResponseService.forbidden(res, "You can only add counter or kitchen staff");
         }
 
         // Email poori system me ek hi baar (login isi se hoga), deleted staff ka bhi count hota hai
         const exists = await staffModel.findOne({ where: { [Op.and]: [sameEmail(email)] } });
         if (exists) return ResponseService.conflict(res, "Email already exists");
 
-        const staff = await staffModel.create({
-            fk_hotel_id: hotelId,
-            fk_role_id: roleId,
-            staff_name: staff_name.trim(),
-            email: String(email).trim().toLowerCase(),
-            password_hash: await bcrypt.hash(String(password), SALT_ROUNDS),
-            phone,
-            status: status ?? true,
+        const password_hash = await bcrypt.hash(String(password), SALT_ROUNDS);
+        // Limit check + create ek hi transaction me (hotel row lock), taaki do request ek saath limit paar na karein
+        const staff = await dbConnect.transaction(async (t) => {
+            const limitErr = await checkLimit(hotelId, "staff", 1, { transaction: t });
+            if (limitErr) throw limitError(limitErr.message);
+            return staffModel.create({
+                fk_hotel_id: hotelId,
+                fk_role_id: roleId,
+                staff_name: staff_name.trim(),
+                email: String(email).trim().toLowerCase(),
+                password_hash,
+                phone,
+                status: status ?? true,
+            }, { transaction: t });
         });
         return ResponseService.created(res, "Staff created successfully", safe(staff));
     } catch (error) {
+        if (error.code === "PLAN_LIMIT") return ResponseService.forbidden(res, error.message);
+        if (error.name === "SequelizeUniqueConstraintError") return ResponseService.conflict(res, "Email already exists");
         return ResponseService.error(res, error.message);
     }
 };
@@ -141,10 +154,21 @@ const update = async (req, res) => {
         }
 
         let nextRole = staff.fk_role_id;
-        if (req.body.fk_role_id !== undefined) {
+        if (req.body.fk_role_id !== undefined && toId(req.body.fk_role_id) !== staff.fk_role_id) {
+            // Role badalna: khud ka nahi, owner ka nahi, aur naya role sirf counter / kitchen
+            if (req.user?.pk_staff_id === id) return ResponseService.forbidden(res, "You cannot change your own role");
+            const current = await roleModel.findOne({ where: { id: staff.fk_role_id } });
+            if (!ASSIGNABLE_ROLES.includes(roleNameOf(current))) {
+                return ResponseService.forbidden(res, "The role of this account cannot be changed");
+            }
             nextRole = toId(req.body.fk_role_id);
             const role = nextRole && (await roleModel.findOne({ where: { id: nextRole, is_deleted: false, status: true } }));
             if (!role) return ResponseService.notFound(res, "Role not found");
+            if (!ASSIGNABLE_ROLES.includes(roleNameOf(role))) {
+                return ResponseService.forbidden(res, "You can only assign the counter or kitchen role");
+            }
+            // counter <-> kitchen se staff ginti nahi badalti (owner ginti me nahi, aur owner ka role badal nahi sakta),
+            // inactive staff bhi ginti me hai, isliye status wapas true karne par bhi limit dobara check ki zarurat nahi
         }
 
         const changes = { staff_name: staff_name.trim(), email: nextEmail, fk_role_id: nextRole, status: status ?? staff.status };

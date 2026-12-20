@@ -1,4 +1,4 @@
-import { Op } from "sequelize";
+import { Op, fn, col } from "sequelize";
 import ResponseService from "../utils/httpService.js";
 import {
     billModel, orderModel, orderItemModel, guestModel, tableModel, staffModel,
@@ -26,21 +26,35 @@ const groupBy = (rows, keyOf, init, add) => {
 
 /**
  * Ek din ki poori report: GET /api/hotel/reports/day?date=YYYY-MM-DD (default: aaj)
+ * Kai din ki: GET /api/hotel/reports/day?from=YYYY-MM-DD&to=YYYY-MM-DD (dono din shamil, max 93 din)
  *
  * Bikri = us din PAID hue bills. Dish / category ki bikri unhi bills ke orders se aati hai,
  * isliye unka jod hamesha summary.subtotal ke barabar hota hai.
  * Refund us din ki bikri se ghatta hai jis din paisa wapas diya (bill purane din ka ho tab bhi).
  * Orders = us din LAGE orders (bill kal bhi ban sakta hai).
  */
+// The report returns every bill / order row of the range, so keep the range bounded (about one quarter)
+const MAX_DAYS = 93;
+
 const dayReport = async (req, res) => {
     try {
         const hotelId = hotelIdOf(req);
-        const date = isBlank(req.query.date) ? dayKey() : parseDayKey(req.query.date);
-        if (!date) return ResponseService.badRequest(res, "date must be a valid day in YYYY-MM-DD format");
+        // ?date=D (ek din) ya ?from=A&to=B (kai din). Kuch nahi = aaj
+        const q = req.query;
+        const fromAsked = isBlank(q.from) ? q.date : q.from;
+        const date = isBlank(fromAsked) ? dayKey() : parseDayKey(fromAsked);
+        const to = isBlank(q.to) ? date : parseDayKey(q.to);
+        if (!date || !to) return ResponseService.badRequest(res, "date, from and to must be valid days in YYYY-MM-DD format");
+        if (to < date) return ResponseService.badRequest(res, "to must be on or after from");
+        const days = Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) / 86_400_000) + 1;
+        if (days > MAX_DAYS) {
+            return ResponseService.badRequest(res, `A report can cover at most ${MAX_DAYS} days. Choose a shorter range (from ${date} to ${addDays(date, MAX_DAYS - 1)} is allowed)`);
+        }
 
-        const inDay = { [Op.between]: [startOfDay(date), endOfDay(date)] };
-        const prevDate = addDays(date, -1);
-        const inPrevDay = { [Op.between]: [startOfDay(prevDate), endOfDay(prevDate)] };
+        const inDay = { [Op.between]: [startOfDay(date), endOfDay(to)] };
+        // Pichhla utne hi din ka samay, e.g. 8-14 ki report ko 1-7 se milao
+        const prevDate = addDays(date, -days);
+        const inPrevDay = { [Op.between]: [startOfDay(prevDate), endOfDay(addDays(date, -1))] };
         const withItems = { model: orderItemModel, as: "items" };
 
         const [allBills, refunds, prevSales, prevRefunds, orders, tables, staff, dishes, categories, complaints, ratings, stages] = await Promise.all([
@@ -67,7 +81,12 @@ const dayReport = async (req, res) => {
             dishModel.findAll({ where: { fk_hotel_id: hotelId }, attributes: ["pk_dish_id", "fk_category_id"] }),
             categoryModel.findAll({ where: { fk_hotel_id: hotelId }, attributes: ["pk_category_id", "category_name"] }),
             complaintModel.findAll({ where: { fk_hotel_id: hotelId, createdAt: inDay }, order: [["pk_complaint_id", "ASC"]] }),
-            dishRatingModel.findAll({ where: { fk_hotel_id: hotelId, updatedAt: inDay }, attributes: ["rating"] }),
+            // COUNT / AVG in SQL instead of loading every rating row
+            dishRatingModel.findOne({
+                where: { fk_hotel_id: hotelId, updatedAt: inDay },
+                attributes: [[fn("COUNT", col("pk_rating_id")), "n"], [fn("AVG", col("rating")), "avg"]],
+                raw: true,
+            }),
             hotelStagesOf(hotelId, true),
         ]);
 
@@ -96,6 +115,15 @@ const dayReport = async (req, res) => {
         for (const b of bills) { const h = hourly[hourOf(b.paid_at)]; h.bills += 1; h.sales = money(h.sales + Number(b.total)); }
         for (const o of valid) hourly[hourOf(o.createdAt)].orders += 1;
 
+        // Har din ka jod (kai din ki report me)
+        const daily = Array.from({ length: days }, (_, i) => ({ date: addDays(date, i), sales: 0, refunds: 0, net: 0, bills: 0, orders: 0 }));
+        const dayIndex = new Map(daily.map((d, i) => [d.date, i]));
+        const dayOf = (at) => daily[dayIndex.get(dayKey(at))];
+        for (const b of bills) { const d = dayOf(b.paid_at); if (d) { d.bills += 1; d.sales = money(d.sales + Number(b.total)); } }
+        for (const r of refunds) { const d = dayOf(r.refunded_at); if (d) d.refunds = money(d.refunds + Number(r.amount)); }
+        for (const o of valid) { const d = dayOf(o.createdAt); if (d) d.orders += 1; }
+        for (const d of daily) d.net = money(d.sales - d.refunds);
+
         // Galle ka milaan: har tareeke se kitna aaya, kitna wapas gaya
         const payments = groupBy(
             [...bills, ...refunds],
@@ -106,6 +134,8 @@ const dayReport = async (req, res) => {
 
         return ResponseService.success(res, "Day report retrieved", {
             date,
+            to,
+            days,
             today: dayKey(),
             timezone: BUSINESS_TZ,
             generatedAt: new Date(),
@@ -133,6 +163,7 @@ const dayReport = async (req, res) => {
             },
             payments,
             hourly,
+            daily,
             dishes: groupBy(
                 billedItems,
                 (i) => `${i.fk_dish_id}|${i.fk_portion_id}|${i.dish_name}|${i.portion_label}`,
@@ -148,8 +179,8 @@ const dayReport = async (req, res) => {
             tables: groupBy(bills, (b) => b.fk_table_id, (b) => ({ table: tableNo.get(b.fk_table_id) ?? 0, bills: 0, sales: 0 }), addBill),
             staff: groupBy(bills, (b) => b.fk_staff_id ?? 0, (b) => ({ name: collectedBy(b), bills: 0, sales: 0 }), addBill),
             feedback: {
-                dishRatings: ratings.length,
-                averageDishRating: ratings.length ? Math.round((ratings.reduce((s, r) => s + r.rating, 0) / ratings.length) * 10) / 10 : null,
+                dishRatings: Number(ratings?.n ?? 0),
+                averageDishRating: Number(ratings?.n ?? 0) ? Math.round(Number(ratings.avg) * 10) / 10 : null,
                 complaints: complaints.map((c) => ({
                     id: c.pk_complaint_id, customer: c.customer_name || "Guest", category: c.category,
                     rating: c.rating, message: c.message, status: c.status, at: c.createdAt,

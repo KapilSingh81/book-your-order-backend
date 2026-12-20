@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { Op } from "sequelize";
+import { Op, fn, col } from "sequelize";
 import { dbConnect } from "../config/db.config.js";
 import ResponseService from "../utils/httpService.js";
 import {
@@ -8,21 +8,22 @@ import {
     complaintModel, supportTicketModel, dishRatingModel, planModel, demoRequestModel,
 } from "../model/index.js";
 import { toInt, isBlank } from "../utils/hotelScope.js";
+import { cleanClientId } from "../utils/clientId.js";
 import { hotelDto, hotelStagesOf, stageDto } from "./hotelController.js";
 import { methodDto } from "./paymentMethodController.js";
 import { snapshot, orderDto } from "../utils/serialize.js";
 import {
     cleanGuest, cleanNote, cleanRequestId, validateItems, openSession, createOrder, findOrderFull, changeOrder, replaceItems,
 } from "../services/ordering.js";
-import { payBill, guestLabel } from "../services/billing.js";
+import { guestLabel } from "../services/billing.js";
 import { notifyNewOrder, notifyAlert } from "../services/push.js";
 import { emitHotelUpdate, subscribeTable } from "../services/events.js";
 import { getPlatformConfig } from "../model/platformConfigModel.js";
 
-const UPLOAD_DIR = "uploads";
+import { UPLOAD_DIR } from "../config/uploads.js";
 
 const envRequireQr = () => String(process.env.REQUIRE_QR_TOKEN ?? "true").toLowerCase() !== "false";
-const envCustomerPay = () => String(process.env.ALLOW_CUSTOMER_PAY ?? "false").toLowerCase() === "true";
+const COMPLAINT_FIELDS = ["pk_complaint_id", "category", "rating", "message", "status", "resolution_note", "createdAt"];
 
 const sameToken = (a, b) => {
     const x = Buffer.from(String(a ?? ""));
@@ -155,12 +156,13 @@ const buildHotelPayload = async (hotel) => {
                 bestseller: d.is_bestseller,
                 available: d.is_available,
                 portions: byDish.get(d.pk_dish_id).map(portionOut),
-                image: d.image_url ? `/${UPLOAD_DIR}/${d.image_url}` : (d.illustration || ""),
+                image: d.image_url ? `/uploads/${d.image_url}` : (d.illustration || ""),
             })),
         tables: tables.map((t) => ({ number: t.table_number, name: t.table_label ?? "", seats: t.seats })),
         payment_methods: methods.map(methodDto),
         settings: {
-            customerPay: !!hotel.allow_customer_pay || envCustomerPay(),
+            // Online payment band hai jab tak verified webhook wala payment gateway nahi lagta (customerPay dekho)
+            customerPay: false,
             requireQr: envRequireQr() && hotel.require_qr_token !== false,
             customerEdit: hotel.allow_customer_edit !== false,
             customerCancel: hotel.allow_customer_cancel !== false,
@@ -187,7 +189,10 @@ const tableState = async (req, res) => {
     try {
         const { hotel, table, error } = await resolveTable(req.params.slug, req.params.number, req.query.k);
         if (error) return error[0](res, error[1]);
-        const data = await snapshot({ hotelId: hotel.pk_hotel_id, tableIds: [table.pk_table_id] });
+        // Dusre guests ka client_id kabhi nahi bhejte. Apna client_id (query ?client_id= ya header X-Client-Id) do
+        // to apne orders me guest.id = apna client_id aur mine=true aata hai
+        const clientId = cleanClientId(req.query.client_id ?? req.get("x-client-id"));
+        const data = await snapshot({ hotelId: hotel.pk_hotel_id, tableIds: [table.pk_table_id], viewer: { clientId } });
         return ResponseService.success(res, "Success", data);
     } catch (e) {
         return ResponseService.error(res, e.message);
@@ -199,13 +204,16 @@ const placeOrder = async (req, res) => {
         const { hotel, table, error } = await resolveTable(req.params.slug, req.body.table, req.body.k);
         if (error) return error[0](res, error[1]);
 
-        const guest = cleanGuest(req.body.guest);
+        const guest = cleanClientId(req.body.guest?.id) ? cleanGuest(req.body.guest) : null;
         if (!guest) return ResponseService.badRequest(res, "Guest id is missing. Please reload the page");
+        const viewer = { clientId: guest.id };
 
+        // Offline / retry: same request_id dobara aaye to wahi order lautao (DB me (hotel, request_id) unique hai)
         const requestId = cleanRequestId(req.body.request_id);
         if (requestId) {
             const again = await findOrderFull({ fk_hotel_id: hotel.pk_hotel_id, client_request_id: requestId });
-            if (again) return ResponseService.success(res, "Order already received", orderDto(again, table.table_number));
+            if (again && again.guest?.client_id !== guest.id) return ResponseService.conflict(res, "Please try placing the order again");
+            if (again) return ResponseService.success(res, "Order already received", orderDto(again, table.table_number, null, viewer));
         }
 
         const geo = checkGeo(hotel, req.body.geo);
@@ -221,7 +229,7 @@ const placeOrder = async (req, res) => {
         const gName = guestLabel(order.guest);
         void notifyNewOrder(hotelId, order, table.table_number, gName, geo.state);
         emitHotelUpdate(hotelId, table.table_number, "order_placed");
-        return ResponseService.created(res, "Order placed", orderDto(order, table.table_number));
+        return ResponseService.created(res, "Order placed", orderDto(order, table.table_number, null, viewer));
     } catch (e) {
         if (e.name === "SequelizeUniqueConstraintError" && req.body?.request_id) {
             const hotel = await hotelModel.findOne({ where: { hotel_slug: String(req.params.slug) } });
@@ -229,9 +237,10 @@ const placeOrder = async (req, res) => {
                 where: { fk_hotel_id: hotel.pk_hotel_id, client_request_id: String(req.body.request_id) },
                 include: [{ model: orderItemModel, as: "items" }, { model: guestModel, as: "guest" }],
             });
-            if (again) {
+            const mineId = cleanClientId(req.body?.guest?.id);
+            if (again && mineId && again.guest?.client_id === mineId) {
                 const t = await tableModel.findOne({ where: { pk_table_id: again.fk_table_id } });
-                return ResponseService.success(res, "Order already received", orderDto(again, t?.table_number ?? 0));
+                return ResponseService.success(res, "Order already received", orderDto(again, t?.table_number ?? 0, null, { clientId: mineId }));
             }
         }
         return ResponseService.error(res, e.message);
@@ -248,7 +257,7 @@ const updateGuestOrder = async (req, res) => {
         if (error) return error[0](res, error[1]);
         if (hotel.allow_customer_edit === false) return ResponseService.forbidden(res, "Order editing is disabled by this hotel");
 
-        const guestId = String(req.body.guest_id ?? "").trim();
+        const guestId = cleanClientId(req.body.guest_id);
         if (!guestId) return ResponseService.badRequest(res, "Guest id is required");
 
         const order = await orderModel.findOne({
@@ -278,7 +287,7 @@ const updateGuestOrder = async (req, res) => {
 
         const fresh = await findOrderFull({ pk_order_id: order.pk_order_id });
         emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "order_updated");
-        return ResponseService.success(res, "Order updated", orderDto(fresh, table.table_number));
+        return ResponseService.success(res, "Order updated", orderDto(fresh, table.table_number, null, { clientId: guestId }));
     } catch (e) {
         return ResponseService.error(res, e.message);
     }
@@ -294,7 +303,7 @@ const cancelGuestOrder = async (req, res) => {
         if (error) return error[0](res, error[1]);
         if (hotel.allow_customer_cancel === false) return ResponseService.forbidden(res, "Order cancellation is disabled by this hotel");
 
-        const guestId = String(req.body.guest_id ?? "").trim();
+        const guestId = cleanClientId(req.body.guest_id);
         if (!guestId) return ResponseService.badRequest(res, "Guest id is required");
 
         const order = await orderModel.findOne({
@@ -319,13 +328,17 @@ const cancelGuestOrder = async (req, res) => {
     }
 };
 
-/** Customer updates their own Name, Seat, or switches Table (if enabled by hotel) */
+/**
+ * Customer updates their own Name, Seat, or switches Table (if enabled by hotel).
+ * Table badalne ke liye naye table ka QR token (new_table_token) bhi chahiye: guest ne wo QR scan kiya ho.
+ * Server kabhi kisi dusre table ka token nahi lautata.
+ */
 const updateGuestProfile = async (req, res) => {
     try {
         const { hotel, table, error } = await resolveTable(req.params.slug, req.body.table, req.body.k);
         if (error) return error[0](res, error[1]);
 
-        const guest = cleanGuest(req.body.guest);
+        const guest = cleanClientId(req.body.guest?.id) ? cleanGuest(req.body.guest) : null;
         if (!guest) return ResponseService.badRequest(res, "Guest id is required");
 
         const newTableNo = toInt(req.body.new_table, null);
@@ -336,18 +349,23 @@ const updateGuestProfile = async (req, res) => {
             }
             const nextT = await tableModel.findOne({ where: { fk_hotel_id: hotel.pk_hotel_id, table_number: newTableNo, is_deleted: false, status: true } });
             if (!nextT) return ResponseService.notFound(res, `Table ${newTableNo} does not exist`);
+            const checkQr = envRequireQr() && hotel.require_qr_token !== false;
+            if (checkQr && !sameToken(req.body.new_table_token, nextT.qr_token)) {
+                return ResponseService.forbidden(res, `Please scan the QR code on table ${newTableNo} to move there`);
+            }
             targetTable = nextT;
         }
+        const switching = targetTable.pk_table_id !== table.pk_table_id;
 
-        await dbConnect.transaction(async (t) => {
+        const found = await dbConnect.transaction(async (t) => {
             const curSession = await tableSessionModel.findOne({ where: { fk_table_id: table.pk_table_id, closed_at: null }, transaction: t });
-            if (!curSession) return;
+            if (!curSession) return false;
             const g = await guestModel.findOne({ where: { fk_session_id: curSession.pk_session_id, client_id: guest.id }, transaction: t });
-            if (!g) return;
+            if (!g) return false;
 
             await g.update({ guest_name: guest.name, seat: guest.seat }, { transaction: t });
 
-            if (targetTable.pk_table_id !== table.pk_table_id) {
+            if (switching) {
                 const nextSession = await openSession(hotel.pk_hotel_id, targetTable.pk_table_id, t);
                 let targetGuest = await guestModel.findOne({ where: { fk_session_id: nextSession.pk_session_id, client_id: guest.id }, transaction: t });
                 if (!targetGuest) {
@@ -365,16 +383,24 @@ const updateGuestProfile = async (req, res) => {
                     { where: { fk_session_id: curSession.pk_session_id, fk_guest_id: g.pk_guest_id, fk_bill_id: null }, transaction: t },
                 );
             }
+            return true;
         });
 
-        emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "guest_updated");
-        if (targetTable.pk_table_id !== table.pk_table_id) {
-            emitHotelUpdate(hotel.pk_hotel_id, targetTable.table_number, "guest_updated");
+        // Guest ne abhi order nahi kiya (server par row nahi): naam/seat sirf phone par hai, wo theek hai.
+        // Par table badalna bina guest ke "ho gaya" nahi bolenge
+        if (!found) {
+            if (switching) return ResponseService.notFound(res, "No orders found for you on this table. Scan the QR on your new table to order there");
+            return ResponseService.success(res, "Guest details saved", { table: table.table_number, token: req.body.k ?? "", guest, saved: false });
         }
+
+        emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "guest_updated");
+        if (switching) emitHotelUpdate(hotel.pk_hotel_id, targetTable.table_number, "guest_updated");
         return ResponseService.success(res, "Guest details updated", {
             table: targetTable.table_number,
-            token: targetTable.pk_table_id !== table.pk_table_id ? targetTable.qr_token : req.body.k,
+            // Sirf wahi token jo guest ne khud bheja (scan kiya hua). Server ka qr_token kabhi nahi
+            token: switching ? String(req.body.new_table_token ?? "") : (req.body.k ?? ""),
             guest,
+            saved: true,
         });
     } catch (e) {
         return ResponseService.error(res, e.message);
@@ -406,23 +432,12 @@ const raiseAlert = async (req, res) => {
     }
 };
 
-const customerPay = async (req, res) => {
-    try {
-        const { hotel, table, error } = await resolveTable(req.params.slug, req.body.table, req.body.k);
-        if (error) return error[0](res, error[1]);
-        if (!hotel.allow_customer_pay && !envCustomerPay()) return ResponseService.forbidden(res, "Please pay at the counter");
-
-        const scope = req.body.scope === "table" ? null : String(req.body.guest_id ?? "");
-        if (scope !== null && !scope) return ResponseService.badRequest(res, "Guest id is required");
-
-        const result = await payBill({ hotelId: hotel.pk_hotel_id, tableId: table.pk_table_id, guestClientId: scope, methodCode: req.body.method, staffId: null });
-        if (result.error) return ResponseService.badRequest(res, result.error);
-        emitHotelUpdate(hotel.pk_hotel_id, table.table_number, "bill_paid");
-        return ResponseService.created(res, "Payment received", result.receipt);
-    } catch (e) {
-        return ResponseService.error(res, e.message);
-    }
-};
+/**
+ * Customer khud online pay: BAND hai (hotel.allow_customer_pay / ALLOW_CUSTOMER_PAY ki parwah kiye bina).
+ * Pehle bina kisi payment proof ke bill "paid" ho jata tha. Jab payment gateway (Razorpay waghera) ka
+ * signature-verified webhook lag jaye, tab bill sirf webhook se paid hoga - yahan se nahi.
+ */
+const customerPay = async (req, res) => ResponseService.forbidden(res, "Online payment not available, please pay at the counter");
 
 export const syncHotelRating = async (hotelId) => {
     const rated = await complaintModel.findAll({
@@ -441,22 +456,21 @@ export const syncHotelRating = async (hotelId) => {
 // ---------- Customer Complaints & Public Support ----------
 const raiseComplaint = async (req, res) => {
     try {
-        const hotel = await hotelModel.findOne({ where: { hotel_slug: String(req.params.slug), is_deleted: false } });
-        if (!hotel) return ResponseService.notFound(res, "Hotel not found");
+        // Sirf table par baitha guest (QR ka token sahi ho) feedback de sakta hai, warna koi bhi fake rating bhar deta
+        const { hotel, table, error } = await resolveTable(req.params.slug, req.body.table, req.body.k);
+        if (error) return error[0](res, error[1]);
 
         const message = String(req.body.message ?? "").trim();
         if (!message) return ResponseService.badRequest(res, "Please describe your feedback or complaint");
 
-        const tableNo = toInt(req.body.table, null);
-        const table = tableNo ? await tableModel.findOne({ where: { fk_hotel_id: hotel.pk_hotel_id, table_number: tableNo, is_deleted: false } }) : null;
         const rating = toInt(req.body.rating, null);
         const validRating = rating && rating >= 1 && rating <= 5 ? rating : null;
 
         const row = await complaintModel.create({
             fk_hotel_id: hotel.pk_hotel_id,
-            fk_table_id: table?.pk_table_id ?? null,
-            fk_order_id: toInt(req.body.order_id, null),
-            client_id: isBlank(req.body.client_id) ? null : String(req.body.client_id).trim().slice(0, 64),
+            fk_table_id: table.pk_table_id,
+            fk_order_id: null,
+            client_id: cleanClientId(req.body.client_id),
             customer_name: isBlank(req.body.customer_name) ? "Guest" : String(req.body.customer_name).trim().slice(0, 80),
             customer_phone: isBlank(req.body.customer_phone) ? null : String(req.body.customer_phone).trim().slice(0, 20),
             category: String(req.body.category || "other").slice(0, 30),
@@ -465,7 +479,9 @@ const raiseComplaint = async (req, res) => {
             status: "open",
         });
         if (validRating) await syncHotelRating(hotel.pk_hotel_id);
-        return ResponseService.created(res, "Feedback submitted", row);
+        const out = {};
+        for (const k of COMPLAINT_FIELDS) out[k] = row[k] ?? null;
+        return ResponseService.created(res, "Feedback submitted", out);
     } catch (e) {
         return ResponseService.error(res, e.message);
     }
@@ -473,36 +489,58 @@ const raiseComplaint = async (req, res) => {
 
 const rateDishes = async (req, res) => {
     try {
-        const hotel = await hotelModel.findOne({ where: { hotel_slug: String(req.params.slug), is_deleted: false } });
-        if (!hotel) return ResponseService.notFound(res, "Hotel not found");
-        if (hotel.is_active === false) return ResponseService.forbidden(res, "This hotel is currently unavailable");
+        // Table ka QR token zaroori, aur client_id ne is hotel me order kiya ho. Sirf wahi dish rate jo khud mangayi thi
+        const { hotel, error } = await resolveTable(req.params.slug, req.body.table, req.body.k);
+        if (error) return error[0](res, error[1]);
 
-        const clientId = String(req.body.client_id ?? "").trim();
-        if (!/^[A-Za-z0-9_-]{6,64}$/.test(clientId)) return ResponseService.badRequest(res, "Valid client_id is required");
+        const clientId = cleanClientId(req.body.client_id);
+        if (!clientId) return ResponseService.badRequest(res, "Valid client_id is required");
 
         const rawRatings = Array.isArray(req.body.ratings) ? req.body.ratings.slice(0, 40) : [];
         if (!rawRatings.length) return ResponseService.badRequest(res, "Select at least one dish rating");
 
-        const dishIds = [...new Set(rawRatings.map((r) => toInt(r?.dish_id, null)).filter(Boolean))];
-        const dishes = await dishModel.findAll({
-            where: { pk_dish_id: dishIds, fk_hotel_id: hotel.pk_hotel_id, is_deleted: false },
+        const guests = await guestModel.findAll({ where: { client_id: clientId }, attributes: ["pk_guest_id"], limit: 500 });
+        const myOrders = guests.length
+            ? await orderModel.findAll({
+                where: { fk_hotel_id: hotel.pk_hotel_id, fk_guest_id: guests.map((g) => g.pk_guest_id), is_void: false },
+                attributes: ["pk_order_id"],
+            })
+            : [];
+        if (!myOrders.length) return ResponseService.forbidden(res, "You can rate dishes after ordering them");
+        const orderedRows = await orderItemModel.findAll({
+            where: { fk_order_id: myOrders.map((o) => o.pk_order_id) },
+            attributes: ["fk_dish_id"],
         });
+        const ordered = new Set(orderedRows.map((r) => r.fk_dish_id));
+
+        const dishIds = [...new Set(rawRatings.map((r) => toInt(r?.dish_id, null)).filter((id) => id && ordered.has(id)))];
+        const dishes = dishIds.length
+            ? await dishModel.findAll({ where: { pk_dish_id: dishIds, fk_hotel_id: hotel.pk_hotel_id, is_deleted: false }, attributes: ["pk_dish_id"] })
+            : [];
         const validIds = new Set(dishes.map((d) => d.pk_dish_id));
         const updated = [];
+        const done = new Set();
 
         for (const r of rawRatings) {
             const dishId = toInt(r?.dish_id, null);
             const score = toInt(r?.rating, null);
-            if (!dishId || !validIds.has(dishId) || !score || score < 1 || score > 5) continue;
+            if (!dishId || done.has(dishId) || !validIds.has(dishId) || !score || score < 1 || score > 5) continue;
+            done.add(dishId);
 
             const existing = await dishRatingModel.findOne({ where: { fk_dish_id: dishId, client_id: clientId } });
             if (existing) await existing.update({ rating: score });
             else await dishRatingModel.create({ fk_hotel_id: hotel.pk_hotel_id, fk_dish_id: dishId, client_id: clientId, rating: score });
 
-            const all = await dishRatingModel.findAll({ where: { fk_dish_id: dishId }, attributes: ["rating"] });
-            const avg = Math.round((all.reduce((s, x) => s + Number(x.rating), 0) / all.length) * 10) / 10;
-            await dishModel.update({ rating: avg, votes: all.length }, { where: { pk_dish_id: dishId } });
-            updated.push({ dish_id: dishId, rating: avg, votes: all.length });
+            // Average + ginti DB se (saari rows load nahi karte)
+            const agg = await dishRatingModel.findOne({
+                where: { fk_dish_id: dishId },
+                attributes: [[fn("AVG", col("rating")), "avg"], [fn("COUNT", col("pk_rating_id")), "votes"]],
+                raw: true,
+            });
+            const votes = Number(agg?.votes ?? 0);
+            const avg = votes ? Math.round(Number(agg.avg) * 10) / 10 : 0;
+            await dishModel.update({ rating: avg, votes }, { where: { pk_dish_id: dishId } });
+            updated.push({ dish_id: dishId, rating: avg, votes });
         }
 
         return ResponseService.success(res, "Thank you for rating your dishes!", updated);
@@ -511,19 +549,51 @@ const rateDishes = async (req, res) => {
     }
 };
 
+/** Ek IP / ek table par kitne public SSE connection khule reh sakte hain (memory / file-descriptor bachane ke liye) */
+const SSE_PER_IP = 20;
+const SSE_PER_TABLE = 50;
+const sseByIp = new Map();
+const sseByTable = new Map();
+const bump = (map, key, d) => {
+    const n = (map.get(key) ?? 0) + d;
+    if (n <= 0) map.delete(key);
+    else map.set(key, n);
+};
+
 const streamEvents = async (req, res) => {
     try {
         const { hotel, table, error } = await resolveTable(req.params.slug, req.query.table, req.query.k);
         if (error) return error[0](res, error[1]);
+
+        const ipKey = String(req.ip);
+        const tableKey = `${hotel.pk_hotel_id}:${table.table_number}`;
+        if ((sseByIp.get(ipKey) ?? 0) >= SSE_PER_IP || (sseByTable.get(tableKey) ?? 0) >= SSE_PER_TABLE) {
+            return ResponseService.tooManyRequests(res, "Too many open connections. Please close other tabs");
+        }
+        bump(sseByIp, ipKey, 1);
+        bump(sseByTable, tableKey, 1);
+
         res.setHeader("Content-Type", "text/event-stream");
-        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
         res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
         res.flushHeaders?.();
         res.write(`event: connected\ndata: ${JSON.stringify({ table: table.table_number })}\n\n`);
         const unsubscribe = subscribeTable(hotel.pk_hotel_id, table.table_number, res);
-        req.on("close", unsubscribe);
+        let done = false;
+        const cleanup = () => {
+            if (done) return;
+            done = true;
+            unsubscribe();
+            bump(sseByIp, ipKey, -1);
+            bump(sseByTable, tableKey, -1);
+        };
+        req.on("close", cleanup);
+        res.on("close", cleanup);
+        res.on("error", cleanup);
     } catch (e) {
-        return ResponseService.error(res, e.message);
+        if (!res.headersSent) return ResponseService.error(res, e.message);
+        return res.end();
     }
 };
 
@@ -531,10 +601,12 @@ const myComplaints = async (req, res) => {
     try {
         const hotel = await hotelModel.findOne({ where: { hotel_slug: String(req.params.slug), is_deleted: false } });
         if (!hotel) return ResponseService.notFound(res, "Hotel not found");
-        const clientId = String(req.query.client_id ?? "").trim();
+        const clientId = cleanClientId(req.query.client_id);
         if (!clientId) return ResponseService.success(res, "Complaints retrieved", []);
+        // Sirf wahi jo guest ko chahiye: phone / client_id / table waghera nahi
         const rows = await complaintModel.findAll({
             where: { fk_hotel_id: hotel.pk_hotel_id, client_id: clientId },
+            attributes: COMPLAINT_FIELDS,
             order: [["pk_complaint_id", "DESC"]],
             limit: 30,
         });

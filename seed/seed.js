@@ -1,21 +1,22 @@
 // Demo hotel banata hai: npm run seed
 // Login: owner@hotelsunrise.in / Owner@123, counter@hotelsunrise.in / Counter@123, kitchen@hotelsunrise.in / Kitchen@123
 import "dotenv/config";
+import "./guard.js";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
-import { dbConnect } from "../config/db.config.js";
+import { dbConnect, syncSchemaOnBoot } from "../config/db.config.js";
 import {
     hotelModel, roleModel, staffModel, categoryModel, dishModel, dishPortionModel, tableModel, paymentMethodModel,
 } from "../model/index.js";
 import { DEFAULT_PAYMENT_METHODS } from "../model/paymentMethodModel.js";
-import { ensureRoles } from "../services/bootstrap.js";
+import { seedRoles } from "./roles.js";
 import { DEMO_CATEGORIES, DEMO_DISHES } from "./demoMenu.js";
 
 const SLUG = "hotel-sunrise";
 const token = () => crypto.randomBytes(6).toString("base64url").replace(/[-_]/g, "x").slice(0, 8).toLowerCase();
 
-await dbConnect.sync({ alter: process.env.DB_SYNC_ALTER !== "false" });
-await ensureRoles();
+await syncSchemaOnBoot();
+await seedRoles();
 
 let hotel = await hotelModel.findOne({ where: { hotel_slug: SLUG } });
 if (hotel) {

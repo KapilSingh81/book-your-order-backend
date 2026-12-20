@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
-import { Op } from "sequelize";
+import { Op, QueryTypes, fn, col } from "sequelize";
+import { dbConnect } from "../config/db.config.js";
 import ResponseService from "../utils/httpService.js";
 import {
     hotelModel, orderStageModel, orderModel, orderItemModel, billModel, refundModel,
@@ -11,9 +12,9 @@ import { hotelIdOf, isBlank, toBool, toId, slugify } from "../utils/hotelScope.j
 import { parseTheme, parseContent } from "../utils/hotelConfig.js";
 import { effectivePlanOf, usageOf } from "../services/planLimits.js";
 import { orderLabel } from "../utils/serialize.js";
-import { addDays, dayKey, endOfDay, parseDayKey, startOfDay, startOfToday } from "../utils/businessDay.js";
+import { BUSINESS_TZ, addDays, dayKey, endOfDay, parseDayKey, startOfDay, startOfToday } from "../utils/businessDay.js";
 
-const UPLOAD_DIR = "uploads";
+import { UPLOAD_DIR } from "../config/uploads.js";
 const removeFile = (filename) => { if (filename) fs.unlink(path.join(UPLOAD_DIR, filename), () => {}); };
 const optionalText = (v) => (isBlank(v) ? null : String(v).trim());
 
@@ -59,8 +60,8 @@ export const hotelDto = (h) => ({
     hotel_address: h.hotel_address,
     GSTIN: h.GSTIN,
     website: h.website,
-    logo: h.logo ? `/${UPLOAD_DIR}/${h.logo}` : null,
-    cover_image: h.cover_image ? `/${UPLOAD_DIR}/${h.cover_image}` : null,
+    logo: h.logo ? `/uploads/${h.logo}` : null,
+    cover_image: h.cover_image ? `/uploads/${h.cover_image}` : null,
     tax_rate: Number(h.tax_rate),
     tax_label: h.tax_label || "GST",
     split_tax: h.split_tax !== false,
@@ -77,7 +78,7 @@ export const hotelDto = (h) => ({
     longitude: h.longitude === null ? null : Number(h.longitude),
     geo_radius_m: h.geo_radius_m,
     geo_mode: h.geo_mode,
-    google_rating: Number(h.google_rating ?? 4.5),
+    google_rating: Number(h.google_rating ?? 0),
     google_reviews_count: Number(h.google_reviews_count ?? 0),
     is_active: h.is_active !== false,
     fk_plan_id: h.fk_plan_id ?? null,
@@ -369,12 +370,24 @@ const deleteStage = async (req, res) => {
 };
 
 // ---------- Hotel Owner Dashboard & Plan ----------
+const DASHBOARD_MAX_DAYS = 366;
+
+/** SUM(amount) / COUNT(*) per business (IST) day, done in SQL. Returns [{ day: "YYYY-MM-DD", n, amount }] */
+const sumPerDay = (table, amountCol, timeCol, where, replacements) => dbConnect.query(
+    `SELECT to_char(("${timeCol}" AT TIME ZONE :tz), 'YYYY-MM-DD') AS day, COUNT(*)::int AS n, COALESCE(SUM("${amountCol}"), 0)::float AS amount
+     FROM "${table}" WHERE ${where} GROUP BY 1`,
+    { replacements: { tz: BUSINESS_TZ, ...replacements }, type: QueryTypes.SELECT },
+);
+
 const dashboard = async (req, res) => {
     try {
         const hotelId = hotelIdOf(req);
         const toKey = parseDayKey(req.query.to) ?? dayKey();
         const fromKey = parseDayKey(req.query.from) ?? addDays(toKey, -6);
         if (fromKey > toKey) return ResponseService.badRequest(res, "The start date must be before the end date");
+        if (Math.round((Date.parse(toKey) - Date.parse(fromKey)) / 86400000) + 1 > DASHBOARD_MAX_DAYS) {
+            return ResponseService.badRequest(res, `The dashboard can show at most ${DASHBOARD_MAX_DAYS} days at a time`);
+        }
         const from = startOfDay(fromKey);
         const to = endOfDay(toKey);
 
@@ -383,13 +396,18 @@ const dashboard = async (req, res) => {
         const prevFrom = startOfDay(addDays(fromKey, -days));
         const prevTo = new Date(from.getTime() - 1);
 
-        const [{ hotel, plan, expired }, usage, bills, prevBills, refunds, ordersInRange, todayOrders, recentOrders, tables] = await Promise.all([
+        // Sums / counts are aggregated in SQL per business day; only the 5 recent orders are loaded as rows
+        const [{ hotel, plan, expired }, usage, billDays, prevBillSum, refundDays, orderStats, todayOrders, recentOrders, tables] = await Promise.all([
             effectivePlanOf(hotelId),
             usageOf(hotelId),
-            billModel.findAll({ where: { fk_hotel_id: hotelId, is_void: false, paid_at: { [Op.between]: [from, to] } }, order: [["paid_at", "ASC"]] }),
-            billModel.findAll({ where: { fk_hotel_id: hotelId, is_void: false, paid_at: { [Op.between]: [prevFrom, prevTo] } } }),
-            refundModel.findAll({ where: { fk_hotel_id: hotelId, refunded_at: { [Op.between]: [prevFrom, to] } } }),
-            orderModel.findAll({ where: { fk_hotel_id: hotelId, is_void: false, createdAt: { [Op.between]: [from, to] } } }),
+            sumPerDay("bill_master", "total", "paid_at", `"fk_hotel_id" = :hotelId AND "is_void" = false AND "paid_at" BETWEEN :from AND :to`, { hotelId, from, to }),
+            billModel.sum("total", { where: { fk_hotel_id: hotelId, is_void: false, paid_at: { [Op.between]: [prevFrom, prevTo] } } }),
+            sumPerDay("bill_refund", "amount", "refunded_at", `"fk_hotel_id" = :hotelId AND "refunded_at" BETWEEN :from AND :to`, { hotelId, from: prevFrom, to }),
+            orderModel.findOne({
+                where: { fk_hotel_id: hotelId, is_void: false, createdAt: { [Op.between]: [from, to] } },
+                attributes: [[fn("COUNT", col("pk_order_id")), "orders"], [fn("COUNT", fn("DISTINCT", col("fk_guest_id"))), "guests"]],
+                raw: true,
+            }),
             orderModel.count({ where: { fk_hotel_id: hotelId, is_void: false, createdAt: { [Op.gte]: startOfToday() } } }),
             orderModel.findAll({
                 where: { fk_hotel_id: hotelId, is_void: false },
@@ -401,22 +419,20 @@ const dashboard = async (req, res) => {
         ]);
 
         const tableNo = new Map(tables.map((t) => [t.pk_table_id, t.table_number]));
-        // Refund jis din diya usi din ki bikri se ghatta hai (day report jaisa hi)
-        const given = (a, b) => refunds.filter((r) => r.refunded_at >= a && r.refunded_at <= b).reduce((s, r) => s + Number(r.amount), 0);
-        const revenue = bills.reduce((s, b) => s + Number(b.total), 0) - given(from, to);
-        const prevRevenue = prevBills.reduce((s, b) => s + Number(b.total), 0) - given(prevFrom, prevTo);
+        // Refund jis din diya usi din ki bikri se ghatta hai (day report jaisa hi). Day keys are IST days, so day >= fromKey <=> time >= from
+        const refundIn = refundDays.filter((r) => r.day >= fromKey).reduce((s, r) => s + Number(r.amount), 0);
+        const refundPrev = refundDays.filter((r) => r.day < fromKey).reduce((s, r) => s + Number(r.amount), 0);
+        const revenue = billDays.reduce((s, d) => s + Number(d.amount), 0) - refundIn;
+        const prevRevenue = Number(prevBillSum || 0) - refundPrev;
         const growthPct = prevRevenue > 0 ? Math.round(((revenue - prevRevenue) / prevRevenue) * 1000) / 10 : (revenue > 0 ? 100 : 0);
+        const totalBills = billDays.reduce((s, d) => s + Number(d.n), 0);
 
-        const guestIds = new Set(ordersInRange.map((o) => o.fk_guest_id));
+        const r2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
         const dailyMap = new Map();
-        for (const b of bills) {
-            const key = dayKey(b.paid_at);
-            dailyMap.set(key, Math.round(((dailyMap.get(key) ?? 0) + Number(b.total)) * 100) / 100);
-        }
-        for (const r of refunds) {
-            if (r.refunded_at < from) continue;
-            const key = dayKey(r.refunded_at);
-            dailyMap.set(key, Math.round(((dailyMap.get(key) ?? 0) - Number(r.amount)) * 100) / 100);
+        for (const d of billDays) dailyMap.set(d.day, r2((dailyMap.get(d.day) ?? 0) + Number(d.amount)));
+        for (const r of refundDays) {
+            if (r.day < fromKey) continue;
+            dailyMap.set(r.day, r2((dailyMap.get(r.day) ?? 0) - Number(r.amount)));
         }
         const series = [];
         for (let key = fromKey; key <= toKey; key = addDays(key, 1)) {
@@ -459,9 +475,9 @@ const dashboard = async (req, res) => {
             } : null,
             kpis: {
                 todayOrders,
-                totalOrders: ordersInRange.length,
-                totalBills: bills.length,
-                customersServed: guestIds.size,
+                totalOrders: Number(orderStats?.orders ?? 0),
+                totalBills,
+                customersServed: Number(orderStats?.guests ?? 0),
                 revenue: Math.round(revenue * 100) / 100,
                 prevRevenue: Math.round(prevRevenue * 100) / 100,
                 growthPct,

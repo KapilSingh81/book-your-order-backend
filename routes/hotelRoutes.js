@@ -5,6 +5,7 @@ import {
     dashboard, getPlans, requestPlanUpgrade,
 } from "../controller/hotelController.js";
 import { dayReport } from "../controller/reportController.js";
+import { planCheckout, planVerify } from "../controller/paymentController.js";
 import { upload } from "../middleware/upload.js";
 import Auth, { allow } from "../middleware/auth.js";
 
@@ -32,5 +33,8 @@ hotelRouter.get("/dashboard", Auth, allow("owner"), dashboard);
 hotelRouter.get("/reports/day", Auth, allow("owner"), dayReport);
 hotelRouter.get("/plans", Auth, allow("owner"), getPlans);
 hotelRouter.post("/plans/upgrade", Auth, allow("owner"), requestPlanUpgrade);
+// Razorpay: plan ka online payment (amount server pe plan se, activation signature + Razorpay confirm ke baad)
+hotelRouter.post("/plans/checkout", Auth, allow("owner"), planCheckout);
+hotelRouter.post("/plans/verify", Auth, allow("owner"), planVerify);
 
 export default hotelRouter;

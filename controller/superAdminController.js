@@ -1,4 +1,4 @@
-import { Op } from "sequelize";
+import { Op, fn, col, literal } from "sequelize";
 import ResponseService from "../utils/httpService.js";
 import {
     hotelModel, planModel, subscriptionModel, billModel, orderModel,
@@ -10,6 +10,16 @@ import { createResetToken } from "../services/passwordReset.js";
 import { toId, toBool, toInt, isBlank, slugify } from "../utils/hotelScope.js";
 
 const DAY_MS = 86400000;
+
+const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+
+/** COUNT(*) per fk_hotel_id in SQL -> Map(hotelId -> count) */
+const countByHotel = async (model, where) => {
+    const rows = await model.findAll({
+        where, attributes: ["fk_hotel_id", [fn("COUNT", col("*")), "n"]], group: ["fk_hotel_id"], raw: true,
+    });
+    return new Map(rows.map((r) => [r.fk_hotel_id, Number(r.n)]));
+};
 
 const expiryInfo = (hotel, plan) => {
     const now = Date.now();
@@ -32,14 +42,15 @@ const dashboard = async (req, res) => {
         const soonCutoff = new Date(now.getTime() + soonDays * DAY_MS);
 
         const [
-            totalHotels, activeHotels, totalOrders, bills, activeSubs, pendingSubs,
+            totalHotels, activeHotels, totalOrders, gmvRow, planRevenueRow, pendingSubs,
             openComplaints, openTickets, openDemoRequests, allHotels, plans,
         ] = await Promise.all([
             hotelModel.count({ where: { is_deleted: false } }),
             hotelModel.count({ where: { is_deleted: false, is_active: true } }),
             orderModel.count({ where: { is_void: false } }),
-            billModel.findAll({ where: { is_void: false }, attributes: ["total", "refunded_amount"] }),
-            subscriptionModel.findAll({ where: { status: "active" } }),
+            // Sums in SQL, not by loading every bill / subscription into memory
+            billModel.findOne({ where: { is_void: false }, attributes: [[literal('COALESCE(SUM("total" - "refunded_amount"), 0)'), "gmv"]], raw: true }),
+            subscriptionModel.findOne({ where: { status: "active" }, attributes: [[fn("COALESCE", fn("SUM", col("amount_paid")), 0), "revenue"]], raw: true }),
             subscriptionModel.count({ where: { status: "pending" } }),
             complaintModel.count({ where: { status: { [Op.ne]: "resolved" } } }),
             supportTicketModel.count({ where: { status: { [Op.in]: ["open", "in_progress"] } } }),
@@ -79,15 +90,17 @@ const dashboard = async (req, res) => {
         }
         expiringHotels.sort((a, b) => new Date(a.plan_expires_at).getTime() - new Date(b.plan_expires_at).getTime());
 
-        const gmv = Math.round(bills.reduce((s, b) => s + Number(b.total) - Number(b.refunded_amount), 0) * 100) / 100;
-        const planRevenue = Math.round(activeSubs.reduce((s, x) => s + Number(x.amount_paid), 0) * 100) / 100;
+        const gmv = round2(gmvRow?.gmv);
+        const planRevenue = round2(planRevenueRow?.revenue);
 
-        // Plan-wise hotel count breakdown
+        // Plan-wise hotel count breakdown (one pass instead of filter per plan)
+        const perPlan = new Map();
+        for (const h of allHotels) perPlan.set(h.fk_plan_id, (perPlan.get(h.fk_plan_id) ?? 0) + 1);
         const planCounts = plans.map((p) => ({
             pk_plan_id: p.pk_plan_id,
             plan_name: p.plan_name,
             plan_code: p.plan_code,
-            hotels: allHotels.filter((h) => h.fk_plan_id === p.pk_plan_id).length,
+            hotels: perPlan.get(p.pk_plan_id) ?? 0,
         }));
 
         return ResponseService.success(res, "Super admin dashboard", {
@@ -135,25 +148,20 @@ const listHotels = async (req, res) => {
             order: [["pk_hotel_id", "DESC"]],
         });
         const ids = hotels.map((h) => h.pk_hotel_id);
-        const [staffRows, tableRows, dishRows, billRows] = ids.length ? await Promise.all([
-            staffModel.findAll({ where: { fk_hotel_id: ids, is_deleted: false }, attributes: ["fk_hotel_id"] }),
-            tableModel.findAll({ where: { fk_hotel_id: ids, is_deleted: false }, attributes: ["fk_hotel_id"] }),
-            dishModel.findAll({ where: { fk_hotel_id: ids, is_deleted: false }, attributes: ["fk_hotel_id"] }),
-            billModel.findAll({ where: { fk_hotel_id: ids, is_void: false }, attributes: ["fk_hotel_id", "total", "refunded_amount"] }),
-        ]) : [[], [], [], []];
+        // Counts and revenue are aggregated in SQL (GROUP BY fk_hotel_id)
+        const [sc, tc, dc, billRows] = ids.length ? await Promise.all([
+            countByHotel(staffModel, { fk_hotel_id: ids, is_deleted: false }),
+            countByHotel(tableModel, { fk_hotel_id: ids, is_deleted: false }),
+            countByHotel(dishModel, { fk_hotel_id: ids, is_deleted: false }),
+            billModel.findAll({
+                where: { fk_hotel_id: ids, is_void: false },
+                attributes: ["fk_hotel_id", [fn("COUNT", col("*")), "n"], [literal('COALESCE(SUM("total" - "refunded_amount"), 0)'), "revenue"]],
+                group: ["fk_hotel_id"], raw: true,
+            }),
+        ]) : [new Map(), new Map(), new Map(), []];
 
-        const countMap = (rows) => {
-            const m = new Map();
-            for (const r of rows) m.set(r.fk_hotel_id, (m.get(r.fk_hotel_id) ?? 0) + 1);
-            return m;
-        };
-        const revMap = new Map();
-        const billCountMap = new Map();
-        for (const b of billRows) {
-            billCountMap.set(b.fk_hotel_id, (billCountMap.get(b.fk_hotel_id) ?? 0) + 1);
-            revMap.set(b.fk_hotel_id, (revMap.get(b.fk_hotel_id) ?? 0) + Number(b.total) - Number(b.refunded_amount));
-        }
-        const sc = countMap(staffRows), tc = countMap(tableRows), dc = countMap(dishRows);
+        const revMap = new Map(billRows.map((b) => [b.fk_hotel_id, Number(b.revenue)]));
+        const billCountMap = new Map(billRows.map((b) => [b.fk_hotel_id, Number(b.n)]));
 
         const expiryFilter = String(req.query.expiry ?? "");
         const result = hotels.map((h) => {
@@ -165,7 +173,7 @@ const listHotels = async (req, res) => {
                 table_count: tc.get(h.pk_hotel_id) ?? 0,
                 dish_count: dc.get(h.pk_hotel_id) ?? 0,
                 total_bills: billCountMap.get(h.pk_hotel_id) ?? 0,
-                total_revenue: Math.round((revMap.get(h.pk_hotel_id) ?? 0) * 100) / 100,
+                total_revenue: round2(revMap.get(h.pk_hotel_id) ?? 0),
             };
         }).filter((h) => {
             if (expiryFilter === "expiring_soon") return h.is_expiring_soon;
@@ -421,8 +429,8 @@ const updateHotelRating = async (req, res) => {
         if (!hotel) return ResponseService.notFound(res, "Hotel not found");
 
         const rating = Number(req.body.google_rating);
-        if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
-            return ResponseService.badRequest(res, "Rating must be between 1 and 5");
+        if (!Number.isFinite(rating) || (rating !== 0 && (rating < 1 || rating > 5))) {
+            return ResponseService.badRequest(res, "Rating must be 0 (no rating) or between 1 and 5");
         }
         const changes = { google_rating: Math.round(rating * 10) / 10 };
         if (req.body.google_reviews_count !== undefined) {
@@ -456,7 +464,8 @@ const updatePlatformSettings = async (req, res) => {
         if (!isBlank(b.platform_currency_symbol)) changes.platform_currency_symbol = String(b.platform_currency_symbol).trim().slice(0, 8);
         if (b.default_hotel_rating !== undefined) {
             const r = Number(b.default_hotel_rating);
-            if (Number.isFinite(r) && r >= 1 && r <= 5) changes.default_hotel_rating = Math.round(r * 10) / 10;
+            // 0 = new hotels start unrated (frontend hides it)
+            if (Number.isFinite(r) && (r === 0 || (r >= 1 && r <= 5))) changes.default_hotel_rating = Math.round(r * 10) / 10;
         }
         if (Array.isArray(b.currencies) && b.currencies.length) {
             changes.currencies_json = JSON.stringify(b.currencies.slice(0, 30));

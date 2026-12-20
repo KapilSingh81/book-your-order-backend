@@ -53,3 +53,17 @@ export const emitHotelUpdate = (hotelId, tableNo = null, reason = "update") => {
         }
     }
 };
+
+/** Graceful shutdown: end every open SSE stream (clients reconnect to the next instance). Returns how many were closed. */
+export const closeAllStreams = () => {
+    let n = 0;
+    for (const map of [staffClients, tableClients]) {
+        for (const set of map.values()) {
+            for (const res of set) {
+                try { res.end(); n++; } catch { /* already gone */ }
+            }
+        }
+        map.clear();
+    }
+    return n;
+};

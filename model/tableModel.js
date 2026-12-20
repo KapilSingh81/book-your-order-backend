@@ -15,7 +15,11 @@ export const tableModel = dbConnect.define("table_master", {
     tableName: "table_master",
     freezeTableName: true,
     timestamps: true,
-    indexes: [{ fields: ["fk_hotel_id", "table_number"] }],
+    indexes: [
+        { fields: ["fk_hotel_id", "table_number"] },
+        // Deleted tables keep their number, so uniqueness only among live tables
+        { name: "table_master_hotel_number_uq", unique: true, fields: ["fk_hotel_id", "table_number"], where: { is_deleted: false } },
+    ],
 });
 
 /** Ek table par ek time me ek hi open session hota hai. Table close hone par session band, agle guests ka naya session */

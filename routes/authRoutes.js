@@ -35,15 +35,15 @@ const authRouter = express.Router();
  *       400:
  *         description: Invalid credentials
  */
-// Sirf galat koshish ginti hai: ek email par 10, ek jagah (IP) se kul 50, har 15 minute me
+// Sirf galat koshish ginti hai: ek email par 10 (IP chahe koi bhi ho), ek jagah (IP) se kul 50, har 15 minute me
 const wait = "Too many wrong attempts. Wait 15 minutes and try again";
 const emailKey = (req) => String(req.body?.email ?? "").trim().toLowerCase().slice(0, 150);
 const loginGuard = [
     rateLimit({ windowMs: 15 * 60_000, max: 50, failuresOnly: true, message: wait }),
-    rateLimit({ windowMs: 15 * 60_000, max: 10, keyBy: emailKey, failuresOnly: true, message: wait }),
+    rateLimit({ windowMs: 15 * 60_000, max: 10, keyBy: emailKey, ipless: true, failuresOnly: true, message: wait }),
 ];
 authRouter.post("/login", loginGuard, Login);
-authRouter.post("/refresh", Refresh);
+authRouter.post("/refresh", rateLimit({ windowMs: 15 * 60_000, max: 60 }), Refresh);
 
 /**
  * @swagger
@@ -87,6 +87,7 @@ authRouter.post("/reset-password", rateLimit({ windowMs: 15 * 60_000, max: 20 })
  */
 authRouter.post(
     "/register-hotel",
+    rateLimit({ windowMs: 60 * 60_000, max: 10, message: "Too many sign-ups from this network. Please try again later" }),
     upload.fields([{ name: "logo", maxCount: 1 }, { name: "cover_image", maxCount: 1 }]),
     RegisterHotel,
 );
@@ -130,6 +131,6 @@ authRouter.put("/profile", Auth, UpdateProfile);
  *       200:
  *         description: Password changed
  */
-authRouter.post("/change-password", Auth, ChangePassword);
+authRouter.post("/change-password", Auth, rateLimit({ windowMs: 15 * 60_000, max: 10 }), ChangePassword);
 
 export default authRouter;

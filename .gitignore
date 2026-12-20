@@ -6,6 +6,9 @@
 /out-tsc
 /bazel-out
 
+# Secrets (never commit real env files)
+!.env.example
+
 # Node
 /node_modules
 npm-debug.log
@@ -14,7 +17,6 @@ node_modules/
 dist/
 .angular/
 angular/
-package-lock.json
 .vscode/
 uploads/*
 !uploads/.gitkeep

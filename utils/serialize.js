@@ -15,8 +15,22 @@ const lineDto = (i) => ({
     veg: i.is_veg,
 });
 
+/** Guest ka public (secret nahi) id. client_id hi guest ka "password" hai, wo dusre guests ko kabhi nahi jata */
+export const publicGuestId = (pk) => (pk ? `p${pk}` : "");
+
+/**
+ * Customer view ke liye guest: apna ho to apna client_id (usko pata hi hai), dusre ka ho to sirf public id.
+ * viewer = { clientId } (public table screen). viewer na ho = staff view, purana format.
+ */
+const guestOut = (o, viewer) => {
+    const g = { id: o.guest?.client_id ?? "", name: o.guest?.guest_name ?? "", seat: o.guest?.seat ?? null };
+    if (!viewer) return { guest: g };
+    const mine = !!viewer.clientId && o.guest?.client_id === viewer.clientId;
+    return { guest: { ...g, id: mine ? viewer.clientId : publicGuestId(o.guest?.pk_guest_id ?? o.fk_guest_id), pid: o.guest?.pk_guest_id ?? o.fk_guest_id ?? null }, mine };
+};
+
 /** Order -> customer/counter screens ka format. `id` dikhne wala number (BYO-1042), `pk` asli id */
-export const orderDto = (o, tableNo, billNo = null) => ({
+export const orderDto = (o, tableNo, billNo = null, viewer = null) => ({
     pk: o.pk_order_id,
     id: orderLabel(o.order_no),
     table: tableNo,
@@ -25,7 +39,7 @@ export const orderDto = (o, tableNo, billNo = null) => ({
     createdAt: new Date(o.createdAt).getTime(),
     lines: (o.items ?? []).map(lineDto),
     note: o.note ?? "",
-    guest: { id: o.guest?.client_id ?? "", name: o.guest?.guest_name ?? "", seat: o.guest?.seat ?? null },
+    ...guestOut(o, viewer),
     status: o.status,
     statusAt: new Date(o.status_at).getTime(),
     paidBill: billNo || undefined,
@@ -62,12 +76,19 @@ export const totalsOf = (subtotal, rate, serviceRate = 0, discount = 0) => {
     return { subtotal: sub, discount: off, serviceCharge, tax, total: money(net + serviceCharge + tax) };
 };
 
-export const receiptDto = (b, tableNo, orders, clientIdOf) => ({
+const receiptGuest = (b, clientIdOf, viewer) => {
+    const clientId = b.fk_guest_id ? clientIdOf(b.fk_guest_id) : null;
+    if (!viewer) return { guestId: clientId };
+    const mine = !!viewer.clientId && !!clientId && clientId === viewer.clientId;
+    return { guestId: b.fk_guest_id ? (mine ? viewer.clientId : publicGuestId(b.fk_guest_id)) : null, mine };
+};
+
+export const receiptDto = (b, tableNo, orders, clientIdOf, viewer = null) => ({
     pk: b.pk_bill_id,
     billNo: b.bill_no,
     table: tableNo,
     session: b.fk_session_id,
-    guestId: b.fk_guest_id ? clientIdOf(b.fk_guest_id) : null,
+    ...receiptGuest(b, clientIdOf, viewer),
     guestName: b.guest_name,
     orderIds: orders.map((o) => orderLabel(o.order_no)),
     paidAt: new Date(b.paid_at).getTime(),
@@ -90,7 +111,7 @@ export const receiptDto = (b, tableNo, orders, clientIdOf) => ({
  * Live snapshot. sessionIds = jin sessions ke orders chahiye. sinceDay = aaj ke bills bhi (sales ke liye).
  * Customer ke liye ek table, staff ke liye poora hotel.
  */
-export const snapshot = async ({ hotelId, tableIds = null, includeTodayBills = false }) => {
+export const snapshot = async ({ hotelId, tableIds = null, includeTodayBills = false, viewer = null }) => {
     const tableWhere = { fk_hotel_id: hotelId, is_deleted: false };
     if (tableIds) tableWhere.pk_table_id = tableIds;
     const tables = await tableModel.findAll({ where: tableWhere });
@@ -144,9 +165,9 @@ export const snapshot = async ({ hotelId, tableIds = null, includeTodayBills = f
     return {
         todayRefunds,
         sessions: sessionByTable,
-        orders: orders.map((o) => orderDto(o, tableNo.get(o.fk_table_id), billNoById.get(o.fk_bill_id))),
+        orders: orders.map((o) => orderDto(o, tableNo.get(o.fk_table_id), billNoById.get(o.fk_bill_id), viewer)),
         receipts: bills.map((b) =>
-            receiptDto(b, tableNo.get(b.fk_table_id) ?? 0, ordersByBill.get(b.pk_bill_id) ?? [], (id) => clientIds.get(id) ?? null)),
+            receiptDto(b, tableNo.get(b.fk_table_id) ?? 0, ordersByBill.get(b.pk_bill_id) ?? [], (id) => clientIds.get(id) ?? null, viewer)),
         alerts: alerts.map((a) => ({
             id: String(a.pk_alert_id),
             type: a.type,

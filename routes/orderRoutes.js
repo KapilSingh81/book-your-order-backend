@@ -1,10 +1,13 @@
 import express from "express";
-import { live, setStatus, voidOrder, placeByStaff, streamEvents } from "../controller/orderController.js";
+import { live, setStatus, voidOrder, placeByStaff, streamEvents, eventsTicket } from "../controller/orderController.js";
 import Auth, { allow } from "../middleware/auth.js";
+import { rateLimit } from "../middleware/rateLimit.js";
 
 const orderRouter = express.Router();
-orderRouter.get("/events", streamEvents);
+// SSE: GET /events?ticket=<POST /events/ticket se mila 60s ticket>. Login token URL me nahi
+orderRouter.get("/events", rateLimit({ max: 60 }), streamEvents);
 orderRouter.use(Auth, allow("counter", "kitchen"));
+orderRouter.post("/events/ticket", eventsTicket);
 
 /**
  * @swagger

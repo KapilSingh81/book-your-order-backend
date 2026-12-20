@@ -3,9 +3,10 @@
  * Hotel Sunrise + menu + 12 tables + 3 logins (owner / counter / kitchen). Dobara chalane par kuch dubara nahi banta.
  */
 import "dotenv/config";
+import "./guard.js";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
-import { dbConnect } from "../config/db.config.js";
+import { dbConnect, syncSchemaOnBoot } from "../config/db.config.js";
 import {
     hotelModel, roleModel, staffModel, categoryModel, dishModel, dishPortionModel, tableModel, paymentMethodModel, planModel,
 } from "../model/index.js";
@@ -67,7 +68,7 @@ const LOGINS = [
     ["kitchen", "Kitchen", "kitchen@hotelsunrise.in", "Kitchen@123"],
 ];
 
-await dbConnect.sync({ alter: true });
+await syncSchemaOnBoot();
 await seedRoles();
 
 let hotel = await hotelModel.findOne({ where: { hotel_slug: "hotel-sunrise" } });

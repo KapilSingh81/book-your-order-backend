@@ -10,11 +10,15 @@ import { resolveDiscount } from "./discount.js";
 
 export const guestLabel = (g) => (g.guest_name || "").trim() || (g.seat ? `Seat ${g.seat}` : "Guest");
 
-/** Abhi jo bill banega uska hisaab (kuch save nahi hota). payBill aur quoteBill dono yahin se, taaki dono me rakam same rahe */
-const prepare = async ({ hotelId, tableId, guestClientId, discount, role, t }) => {
+/**
+ * Abhi jo bill banega uska hisaab (kuch save nahi hota). payBill aur quoteBill dono yahin se, taaki dono me rakam same rahe.
+ * lock=true sirf asli bill (payBill) ke liye: session, orders, coupon aur hotel row FOR UPDATE.
+ * quoteBill (preview) koi lock nahi leta, taaki dekhne bhar se counter ka bill na ruke.
+ */
+const prepare = async ({ hotelId, tableId, guestClientId, discount, role, t, lock = true }) => {
     const session = await tableSessionModel.findOne({
         where: { fk_table_id: tableId, fk_hotel_id: hotelId, closed_at: null },
-        transaction: t, lock: t.LOCK.UPDATE,
+        transaction: t, ...(lock ? { lock: t.LOCK.UPDATE } : {}),
     });
     if (!session) return { error: "There is nothing to pay on this table" };
 
@@ -28,15 +32,17 @@ const prepare = async ({ hotelId, tableId, guestClientId, discount, role, t }) =
 
     // Order bhi lock: bill bante waqt guest use edit / cancel na kar de
     const orders = await orderModel.findAll({
-        where, include: [{ model: orderItemModel, as: "items" }], transaction: t, lock: { level: t.LOCK.UPDATE, of: orderModel },
+        where, include: [{ model: orderItemModel, as: "items" }], transaction: t,
+        ...(lock ? { lock: { level: t.LOCK.UPDATE, of: orderModel } } : {}),
     });
     const subtotal = orders.reduce((s, o) => s + o.items.reduce((n, i) => n + Number(i.price) * i.qty, 0), 0);
     if (!orders.length || subtotal <= 0) return { error: "There is nothing to pay" };
 
-    const off = await resolveDiscount({ hotelId, subtotal, input: discount, role, transaction: t });
+    // resolveDiscount locks the coupon row when given a transaction, so the preview reads it without one
+    const off = await resolveDiscount({ hotelId, subtotal, input: discount, role, transaction: lock ? t : undefined });
     if (off.error) return { error: off.error };
 
-    const hotel = await hotelModel.findOne({ where: { pk_hotel_id: hotelId }, transaction: t, lock: t.LOCK.UPDATE });
+    const hotel = await hotelModel.findOne({ where: { pk_hotel_id: hotelId }, transaction: t, ...(lock ? { lock: t.LOCK.UPDATE } : {}) });
     const rate = Number(hotel.tax_rate);
     const scRate = Number(hotel.service_charge_rate || 0);
     return { session, guest, orders, hotel, rate, scRate, off, totals: totalsOf(subtotal, rate, scRate, off.amount) };
@@ -45,7 +51,7 @@ const prepare = async ({ hotelId, tableId, guestClientId, discount, role, t }) =
 /** Payment se pehle dikhane ke liye: is chhoot ke saath kitna banega */
 export const quoteBill = ({ hotelId, tableId, guestClientId = null, discount = null, role = null }) =>
     dbConnect.transaction(async (t) => {
-        const p = await prepare({ hotelId, tableId, guestClientId, discount, role, t });
+        const p = await prepare({ hotelId, tableId, guestClientId, discount, role, t, lock: false });
         return p.error ? { error: p.error } : { totals: p.totals, reason: p.off.reason };
     });
 
@@ -72,7 +78,8 @@ export const payBill = async ({ hotelId, tableId, guestClientId = null, methodCo
             if (off.coupon) await off.coupon.increment("used_count", { transaction: t });
 
             const bill = await billModel.create({
-                bill_no: `${new Date().getFullYear()}-${seq}`,
+                // Year of the business (IST) day, not the server's UTC clock: 31 Dec 23:30 UTC is already next year in India
+                bill_no: `${dayKey().slice(0, 4)}-${seq}`,
                 fk_hotel_id: hotelId, fk_table_id: tableId, fk_session_id: session.pk_session_id,
                 fk_guest_id: guest?.pk_guest_id ?? null,
                 guest_name: guest ? guestLabel(guest) : "",
@@ -100,7 +107,9 @@ export const payBill = async ({ hotelId, tableId, guestClientId = null, methodCo
             return { receipt: receiptDto(bill, table.table_number, orders, () => guestClientId) };
         });
     } catch (e) {
-        return { error: e.message };
+        // DB / lock errors are not user messages: log them, show a plain retry message
+        console.error("payBill failed:", e);
+        return { error: "Could not create the bill, please try again" };
     }
 };
 
